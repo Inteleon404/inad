@@ -200,8 +200,3 @@ Full documentation: **[inad.redrecon.cfd](https://inad.redrecon.cfd/)**
 </p>
 
 ---
-
-<p align="center">
-  <sub><b>Authorized use only</b> — run inAD only against domains you own or are contracted, in writing, to assess.</sub><br>
-  <sub><a href="LICENSE">MIT License</a> · Built by Inteleon404 · BOUNTRIX</sub>
-</p>
