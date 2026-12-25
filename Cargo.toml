@@ -1,0 +1,72 @@
+[package]
+name = "inad"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+authors = ["Inteleon404"]
+description = "inAD - Active Directory Intelligence Framework. One CLI. One target configuration. Every supported AD assessment module."
+license = "MIT"
+repository = "https://github.com/BOUNTRIX/inAD"
+keywords = ["active-directory", "security", "assessment", "ldap", "kerberos"]
+categories = ["command-line-utilities", "security"]
+build = false
+
+[[bin]]
+name = "inad"
+path = "src/main.rs"
+
+[dependencies]
+# CLI argument parsing
+clap = { version = "4.5", features = ["derive", "env", "wrap_help", "color"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Error handling
+thiserror = "1"
+
+# Logging with secret redaction
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Date/time
+chrono = { version = "0.4", features = ["serde", "clock"] }
+
+# SQLite for session storage
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+# DNS resolution with SRV record support (async API; we drive it via a tokio runtime)
+hickory-resolver = { version = "0.24", features = ["system-config"] }
+# Tokio runtime to drive the async DNS resolver from the sync CLI
+tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
+
+# Misc utilities
+uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "4.2.0", default-features = false, features = ["deflate"] }
+sha2 = "0.10.9"
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring", "sync"] }
+# LDAP TLS policy: custom CA files and verification control. These crates are already
+# compiled as ldap3 dependencies; they are named directly so inAD can build the
+# rustls ClientConfig it hands to ldap3.
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = { version = "1", features = ["std"] }
+# No-echo terminal prompt (termios) - libc is already in the dependency tree.
+libc = "0.2"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 1
+
+[profile.dev]
+opt-level = 0
+debug = true

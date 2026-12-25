@@ -1,0 +1,205 @@
+# Reference of the finding rules built into inAD 0.1.0.
+#
+# This file is documentation: the rules are compiled into the binary and are
+# not loaded from disk. `--analyze` (or `--all`) runs every rule over the
+# collected data; each finding carries the evidence it is based on.
+#
+# Severity and confidence are decided per finding from what was collected:
+# a rule that depends on an environmental precondition inAD cannot read
+# reports "medium" confidence, and a template no certificate authority issues
+# is reported with "low" confidence.
+
+# ━━ Authentication (Kerberos exposure read from the directory) ━━
+[rules.asrep_roasting]
+id = "AUTH-01"
+title = "Accounts do not require Kerberos pre-authentication (AS-REP roasting)"
+severity = "medium (critical when the account is privileged)"
+requires = ["userAccountControl has DONT_REQ_PREAUTH", "account enabled"]
+
+[rules.kerberoasting]
+id = "AUTH-02"
+title = "Service accounts are exposed to Kerberoasting"
+severity = "high when an account is privileged or uses RC4 or DES keys; otherwise medium"
+requires = ["servicePrincipalName set", "account enabled"]
+
+[rules.weak_encryption]
+id = "AUTH-03"
+title = "Accounts use DES or RC4 Kerberos encryption"
+severity = "medium (high when an account is DES-only)"
+requires = [
+    "msDS-SupportedEncryptionTypes includes DES or RC4, or is unset on an account with a service principal name",
+    "accounts without the attribute and without a service principal name are not listed",
+]
+
+# ━━ Delegation ━━
+[rules.unconstrained_delegation]
+id = "DELEG-01"
+title = "Unconstrained delegation on member servers or workstations"
+severity = "high (critical when the account is privileged)"
+requires = ["userAccountControl has TRUSTED_FOR_DELEGATION and no msDS-AllowedToDelegateTo", "not a domain controller"]
+
+[rules.constrained_with_protocol_transition]
+id = "DELEG-02"
+title = "Constrained delegation with protocol transition"
+severity = "high"
+requires = ["msDS-AllowedToDelegateTo set", "userAccountControl has TRUSTED_TO_AUTH_FOR_DELEGATION"]
+
+[rules.constrained_delegation]
+id = "DELEG-03"
+title = "Constrained delegation configured"
+severity = "low"
+requires = ["msDS-AllowedToDelegateTo set", "without protocol transition"]
+
+[rules.rbcd]
+id = "DELEG-04"
+title = "Resource-based constrained delegation is configured"
+severity = "low"
+requires = ["msDS-AllowedToActOnBehalfOfOtherIdentity names principals"]
+
+[rules.gmsa_password_readers]
+id = "DELEG-05"
+title = "Principals can read managed service account passwords"
+severity = "low"
+requires = ["msDS-GroupMSAMembership on a group managed service account"]
+
+# ━━ Privileged accounts (adminCount set) ━━
+[rules.privileged_no_preauth]
+id = "PRIV-01"
+title = "Privileged account does not require Kerberos pre-authentication"
+severity = "critical"
+[rules.privileged_spn]
+id = "PRIV-02"
+title = "Privileged account has a service principal name"
+severity = "critical"
+[rules.privileged_never_expires]
+id = "PRIV-03"
+title = "Privileged account password never expires"
+severity = "medium"
+[rules.privileged_unconstrained]
+id = "PRIV-04"
+title = "Privileged account is trusted for unconstrained delegation"
+severity = "critical"
+[rules.privileged_stale]
+id = "PRIV-05"
+title = "Privileged account has not logged on for more than 180 days"
+severity = "low"
+
+# ━━ Domain password policy ━━
+[rules.lockout]
+id = "POLICY-01"
+title = "Account lockout is disabled"
+severity = "high"
+requires = ["lockoutThreshold = 0"]
+[rules.minimum_length]
+id = "POLICY-02"
+title = "Minimum password length is below 8 characters"
+severity = "medium"
+requires = ["minPwdLength < 8"]
+[rules.complexity]
+id = "POLICY-03"
+title = "Password complexity is not required"
+severity = "medium"
+requires = ["pwdProperties without DOMAIN_PASSWORD_COMPLEX (0x1)"]
+[rules.reversible_encryption]
+id = "POLICY-04"
+title = "Passwords are stored with reversible encryption"
+severity = "high"
+requires = ["pwdProperties has DOMAIN_PASSWORD_STORE_CLEARTEXT (0x10)"]
+[rules.history]
+id = "POLICY-05"
+title = "Password history is shorter than 12 passwords"
+severity = "low"
+requires = ["pwdHistoryLength < 12"]
+[rules.machine_quota]
+id = "POLICY-06"
+title = "Domain users can create computer accounts"
+severity = "low"
+requires = ["ms-DS-MachineAccountQuota > 0"]
+[rules.never_expires]
+id = "POLICY-07"
+title = "Passwords never expire domain-wide"
+severity = "medium"
+confidence = "high"
+requires = ["maxPwdAge = 0 (never)", "the domain's password policy was readable"]
+
+# ━━ Trusts ━━
+[rules.sid_filtering]
+id = "TRUST-01"
+title = "Trust to another forest or domain does not filter SIDs"
+severity = "high"
+requires = ["SID filtering disabled on a trust that is not a parent-child trust"]
+[rules.tgt_delegation]
+id = "TRUST-02"
+title = "Forest trust allows unconstrained ticket delegation"
+severity = "high"
+confidence = "medium: the partner forest's functional level is not collected"
+requires = ["trustAttributes without TRUST_ATTRIBUTE_NO_TGTDELEGATION (0x800) on a forest trust"]
+
+# ━━ Access control (from directory security descriptors) ━━
+[rules.dcsync]
+id = "ACL-01"
+title = "Non-administrative principal can replicate directory changes (DCSync)"
+severity = "critical"
+requires = ["GetChanges and GetChangesAll on the domain object, held by one principal"]
+[rules.control_of_privileged]
+id = "ACL-02"
+title = "Non-administrative principal has control over a privileged object"
+severity = "high"
+[rules.direct_control]
+id = "ACL-03"
+title = "Principal has direct control over other accounts or groups"
+severity = "medium"
+[rules.gpo_write]
+id = "GPO-01"
+title = "Non-administrative principal can modify a group policy object"
+severity = "high"
+
+# ━━ Active Directory Certificate Services (LDAP-visible configuration) ━━
+[rules.esc1]
+id = "ADCS-01"
+title = "Certificate template lets the enrollee choose any subject (ESC1)"
+severity = "critical"
+requires = [
+    "msPKI-Certificate-Name-Flag has CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT (0x1)",
+    "an EKU that authenticates clients (Client Authentication, Smart Card Logon, PKINIT, or no EKU)",
+    "a right to enrol",
+]
+[rules.esc2]
+id = "ADCS-02"
+title = "Certificate template allows any purpose (ESC2)"
+severity = "high"
+requires = ["no pKIExtendedKeyUsage, or the Any Purpose EKU (2.5.29.37.0)", "a right to enrol"]
+[rules.esc3]
+id = "ADCS-03"
+title = "Certificate template issues enrollment-agent certificates (ESC3)"
+severity = "medium"
+requires = ["pKIExtendedKeyUsage has the Certificate Request Agent EKU (1.3.6.1.4.1.311.20.2.1)", "a right to enrol"]
+[rules.esc4]
+id = "ADCS-04"
+title = "Certificate template can be modified by non-administrators (ESC4)"
+severity = "high"
+requires = ["GenericAll, GenericWrite, WriteDacl, WriteOwner or Owns on the template, held outside the administrative groups"]
+[rules.esc5]
+id = "ADCS-05"
+title = "Certificate authority object can be modified by non-administrators (ESC5)"
+severity = "high"
+requires = ["the same write relationships on the enrollment-service (CA) object"]
+[rules.esc9]
+id = "ADCS-09"
+title = "Certificate template omits the security extension (ESC9)"
+severity = "medium"
+requires = ["msPKI-Enrollment-Flag has CT_FLAG_NO_SECURITY_EXTENSION (0x80000)", "an EKU that authenticates clients"]
+[rules.esc13]
+id = "ADCS-13"
+title = "Certificate issuance policy is linked to a group (ESC13)"
+severity = "medium"
+requires = ["msDS-OIDToGroupLink on an issuance policy the template names", "an EKU that authenticates clients"]
+[rules.esc15]
+id = "ADCS-15"
+title = "Schema version 1 template lets the enrollee choose the subject (ESC15, CVE-2024-49019)"
+severity = "medium"
+requires = ["msPKI-Template-Schema-Version = 1", "CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT", "a right to enrol"]
+
+# Not decidable from LDAP data and therefore not reported as findings:
+# ESC6, ESC8, ESC16 (CA registry), ESC10, ESC11 (KDC and certificate-mapping
+# settings), and the part of ESC5 that concerns other PKI objects.

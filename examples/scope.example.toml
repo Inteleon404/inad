@@ -1,0 +1,18 @@
+# Example inAD scope file (TOML).
+# Pass it with `inad --scope ./scope.toml`.
+#
+# Only these targets are contacted. Empty means "anything not excluded";
+# a domain controller given with --dc / --dc-ip must be in scope or the run
+# stops before anything is contacted.
+allowlist = [
+    "dc01.example.corp",
+    "dc02.example.corp",
+]
+
+# Never contact these targets, even if they would otherwise be in scope.
+exclude = [
+    "legacy.example.corp",
+]
+
+# Never use hosts published by discovery: only --dc / --dc-ip are contacted.
+no_auto_scope = true

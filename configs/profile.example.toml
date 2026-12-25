@@ -1,0 +1,28 @@
+# Example inAD profile (TOML).
+#
+# Save it as ~/.inad/profiles/<name>.toml (or $INAD_CONFIG_DIR/profiles/) and
+# run `inad --profile <name> --users`. A profile never holds a password: give
+# it with --password-prompt, --password-env or --credential-file at run time.
+#
+# inAD 0.1.0 binds with a simple bind over LDAPS or StartTLS. Kerberos and
+# NTLM are not implemented, so use_kerberos, use_ntlm, ccache and keytab are
+# refused rather than ignored.
+
+domain = "MILLENNIUM.CORP"
+dc = "DC01.MILLENNIUM.CORP"
+username = "operator@MILLENNIUM.CORP"
+
+# Simple bind (the only implemented method).
+auth = "ldap"
+# TLS from the first byte on port 636. Without it inAD tries StartTLS on 389
+# first and refuses to send a password over a plaintext connection.
+use_ldaps = true
+tls_verify = true
+
+# Connection settings.
+timeout = 15
+retries = 3
+page_size = 1000
+
+[meta]
+description = "Lab assessment profile"

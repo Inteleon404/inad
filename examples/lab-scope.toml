@@ -1,0 +1,15 @@
+# Scope file for a lab with one domain controller.
+# Pass it with `inad --scope ./lab-scope.toml`.
+#
+# Replace the address with that of the controller: an address given with
+# --dc-ip must be in scope too, or the run stops before anything is contacted.
+
+allowlist = [
+    "DC01.MILLENNIUM.CORP",
+    "192.0.2.10",
+]
+
+exclude = []
+
+# Only the controller named on the command line is contacted.
+no_auto_scope = true
