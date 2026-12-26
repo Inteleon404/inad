@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="140 -4 434 108" role="img" aria-label="inAD">
+  <title>inAD</title>
+  <defs>
+    <linearGradient id="inadGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5b8cff"/>
+      <stop offset="1" stop-color="#17b9b0"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#inadGrad)" d="M144 0H172V100H144Z"/>
+  <path fill="url(#inadGrad)" d="M190 100V0H220L274 62V0H301V100H272L217 37V100Z"/>
+  <path fill="url(#inadGrad)" transform="translate(314 0) scale(1.02564)" d="M104.28,49.49L81.55,0h-31.23l-3.17,4.76L14.75,53.63,0,75.85l21.55,21.55,63.79-36.94,16.99,37.04,14.01-21.74-12.06-26.27ZM32.89,65.66l32.42-48.87,10.91,23.77-43.32,25.09Z"/>
+  <path fill="url(#inadGrad)" fill-rule="evenodd" d="M452 100V0H518Q570 0 570 50Q570 100 518 100ZM480 78H516Q542 78 542 50Q542 22 516 22H480Z"/>
+</svg>
