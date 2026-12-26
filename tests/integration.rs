@@ -6,10 +6,11 @@
 //! `support/mock_ldap.rs` wherever directory data is needed. They are not a
 //! substitute for a run against an authorized lab.
 //!
-//! What is checked here is the user-visible contract: nothing is written
-//! outside one archive, a failed module is reported as failed with its
-//! stage, the exit code follows the outcome, the archive verifies, and the
-//! session commands work on the result.
+//! What is checked here is the user-visible contract: a plain collection
+//! writes one ingest-ready ZIP for BloodHound CE and nothing else,
+//! `--full-session` writes the session archive, a failed module is reported
+//! as failed with its stage, the exit code follows the outcome, the archive
+//! verifies, and the session commands work on the result.
 
 #[path = "support/mock_ldap.rs"]
 mod mock_ldap;
@@ -150,11 +151,9 @@ fn module<'a>(status: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no module {name}: {}", status["modules"]))
 }
 
-/// Collect from the mock directory over plaintext LDAP.
-fn collect_against_mock(mock: &std::sync::Arc<Mock>, extra: &[&str]) -> (Sandbox, PathBuf, i32) {
-    no_stale_workspaces();
-    let sandbox = Sandbox::new();
-    let port = mock_ldap::start(mock.clone());
+/// A run against the mock directory. `modules` are the module flags,
+/// `extra` everything after them; the output goes to the sandbox.
+fn against_mock(sandbox: &Sandbox, port: u16, modules: &[&str], extra: &[&str]) -> Command {
     let mut command = sandbox.inad();
     command
         .args([
@@ -169,20 +168,49 @@ fn collect_against_mock(mock: &std::sync::Arc<Mock>, extra: &[&str]) -> (Sandbox
         .arg(port.to_string())
         .args([
             "--use-ldap",
-            "--username",
+            "-u",
             "operator@lab.corp",
             "--password",
             PASSWORD,
         ])
-        .args(["--users", "--groups", "--computers", "--output"])
+        .args(modules)
+        .arg("--output")
         .arg(&sandbox.output)
         .args(extra);
+    command
+}
+
+/// Collect from the mock directory over plaintext LDAP into the session
+/// archive, which is opt-in since the ingest ZIP is the default output.
+fn collect_against_mock(mock: &std::sync::Arc<Mock>, extra: &[&str]) -> (Sandbox, PathBuf, i32) {
+    no_stale_workspaces();
+    let sandbox = Sandbox::new();
+    let port = mock_ldap::start(mock.clone());
+    let mut command = against_mock(
+        &sandbox,
+        port,
+        &["--users", "--groups", "--computers", "--full-session"],
+        extra,
+    );
     // The exit code is part of the contract, so the output is taken as it is.
     let output = command.output().unwrap();
     let code = output.status.code().unwrap_or(-1);
     let archive = sandbox.the_archive();
     (sandbox, archive, code)
 }
+
+/// The nine files BloodHound CE ingests, at the root of a ZIP and nowhere else.
+const CE_FILES: [&str; 9] = [
+    "users.json",
+    "groups.json",
+    "computers.json",
+    "domains.json",
+    "ous.json",
+    "containers.json",
+    "gpos.json",
+    "enterprisecas.json",
+    "certtemplates.json",
+];
 
 // ━━ Command line ━━
 
@@ -194,17 +222,70 @@ fn version_and_help() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("inad 0.1.0"));
-    sandbox
+        .stdout(predicate::str::contains(concat!(
+            "inad ",
+            env!("CARGO_PKG_VERSION")
+        )));
+    let help = sandbox.inad().arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    for shown in [
+        "--all",
+        "doctor",
+        "--password-prompt",
+        "-u,",
+        "--full-session",
+    ] {
+        assert!(
+            help.contains(shown),
+            "--help does not show {shown}:\n{help}"
+        );
+    }
+    // The eight sections, in order, and nothing loose.
+    let mut position = 0;
+    for section in [
+        "Target:",
+        "Authentication:",
+        "Transport:",
+        "Collection:",
+        "BloodHound:",
+        "Output:",
+        "Performance:",
+        "Safety:",
+    ] {
+        let at = help
+            .find(section)
+            .unwrap_or_else(|| panic!("--help has no section {section}:\n{help}"));
+        assert!(at > position, "{section} is out of order:\n{help}");
+        position = at;
+    }
+    // BloodHound is a command of its own, with its own help and flag.
+    assert!(help.contains("\n  bloodhound "), "{help}");
+    let sub = sandbox
         .inad()
-        .arg("--help")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("--all"))
-        .stdout(predicate::str::contains("doctor"))
-        .stdout(predicate::str::contains("--password-prompt"))
-        // Modules without an implementation say so in the help text.
-        .stdout(predicate::str::contains("not implemented"));
+        .args(["bloodhound", "--help"])
+        .output()
+        .unwrap();
+    let sub = String::from_utf8(sub.stdout).unwrap();
+    assert!(sub.contains("--from-session"), "{sub}");
+    assert!(sub.contains("Usage: inad bloodhound"), "{sub}");
+    // What does not exist is not advertised.
+    for hidden in [
+        "--threads",
+        "--no-parallel",
+        "--report",
+        "--save-session",
+        "--zip ",
+        "--zip-include-raw",
+        "--read-only",
+        "--use-kerberos",
+        "--use-ntlm",
+        "--rpc",
+        "--shares",
+        "--tls-verify",
+    ] {
+        assert!(!help.contains(hidden), "--help advertises {hidden}");
+    }
     assert!(sandbox.names_in(&sandbox.cwd).is_empty());
     assert!(sandbox.names_in(&sandbox.output).is_empty());
 }
@@ -212,13 +293,18 @@ fn version_and_help() {
 #[test]
 fn nothing_requested_prints_help_and_writes_nothing() {
     let sandbox = Sandbox::new();
-    sandbox
-        .inad()
-        .arg("--domain")
-        .arg("LAB.CORP")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Usage:"));
+    for args in [
+        vec![],
+        vec!["--quiet"],
+        vec!["--output", sandbox.output.to_str().unwrap()],
+    ] {
+        let mut command = sandbox.inad();
+        command.args(args);
+        command
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Usage:"));
+    }
     assert!(sandbox.names_in(&sandbox.output).is_empty());
     assert!(sandbox.names_in(&sandbox.cwd).is_empty());
 }
@@ -351,8 +437,9 @@ fn shipped_examples_work_as_documented() {
         fs::set_permissions(&copy, perms).unwrap();
         // A port nothing listens on: the credential file is read, and the
         // failure is the connection, not the file.
-        sandbox
-            .inad()
+        // The default output: a failed run writes nothing, and says why.
+        let mut failed = sandbox.inad();
+        failed
             .args([
                 "--domain",
                 "lab.corp",
@@ -363,16 +450,43 @@ fn shipped_examples_work_as_documented() {
                 "--retries",
                 "0",
                 "--use-ldap",
+                "-u",
+                "operator@lab.corp",
             ])
             .arg("--credential-file")
             .arg(&copy)
             .args(["--users", "--output"])
-            .arg(&sandbox.output)
+            .arg(&sandbox.output);
+        failed
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("tcp-connect"));
+        assert!(sandbox.names_in(&sandbox.output).is_empty());
+        // With the session archive: the failed run left its honest archive;
+        // it is not this test's subject.
+        let mut archive = sandbox.inad();
+        archive
+            .args([
+                "--domain",
+                "lab.corp",
+                "--dc",
+                "127.0.0.1",
+                "--port",
+                "1",
+                "--retries",
+                "0",
+                "--use-ldap",
+                "--full-session",
+            ])
+            .arg("--credential-file")
+            .arg(&copy)
+            .args(["--users", "--output"])
+            .arg(&sandbox.output);
+        archive
             .assert()
             .code(1)
             .stderr(predicate::str::contains("tcp-connect"));
         fs::remove_file(&copy).unwrap();
-        // The failed run left its (honest) archive; it is not this test's subject.
         fs::remove_file(sandbox.the_archive()).unwrap();
     }
 
@@ -478,12 +592,12 @@ fn refused_connection_is_a_failed_archive_with_the_stage() {
         .arg(port.to_string())
         .args([
             "--use-ldap",
-            "--username",
+            "-u",
             "operator@lab.corp",
             "--password",
             PASSWORD,
         ])
-        .args(["--users", "--groups", "--output"])
+        .args(["--users", "--groups", "--full-session", "--output"])
         .arg(&sandbox.output)
         .assert()
         .code(1)
@@ -653,7 +767,7 @@ fn end_to_end_collection_against_the_mock_directory() {
     assert_eq!(session["status"], "completed");
     assert_eq!(session["exit_code"], 0);
     assert_eq!(session["read_only"], true);
-    assert_eq!(session["inad_version"], "0.1.0");
+    assert_eq!(session["inad_version"], env!("CARGO_PKG_VERSION"));
     let status = json_entry(&archive, "metadata/collection-status.json");
     for name in [
         "ldap",
@@ -1426,12 +1540,12 @@ fn interrupt_writes_an_archive_and_exits_130() {
         .arg(port.to_string())
         .args([
             "--use-ldap",
-            "--username",
+            "-u",
             "operator@lab.corp",
             "--password",
             PASSWORD,
         ])
-        .args(["--users", "--groups", "--output"])
+        .args(["--users", "--groups", "--full-session", "--output"])
         .arg(&sandbox.output)
         .env("INAD_CONFIG_DIR", &sandbox.config)
         .current_dir(&sandbox.cwd)
@@ -1520,7 +1634,7 @@ fn doctor_offline_reports_the_local_environment() {
         .output()
         .unwrap();
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["version"], "0.1.0");
+    assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
     assert!(report["checks"].as_array().unwrap().len() >= 5);
     assert!(
         sandbox.names_in(&sandbox.output).is_empty(),
@@ -1584,4 +1698,662 @@ fn profile_lifecycle() {
         .assert()
         .failure()
         .code(1);
+}
+
+// ━━ BloodHound CE ingest ━━
+
+/// A sandbox and the flags every run against the mock directory needs: the
+/// plaintext port of the mock, forced with `--use-ldap --port`.
+fn mock_sandbox(mock: &std::sync::Arc<Mock>) -> (Sandbox, Vec<String>) {
+    no_stale_workspaces();
+    let sandbox = Sandbox::new();
+    let port = mock_ldap::start(mock.clone());
+    let common = vec![
+        "--domain".to_string(),
+        "lab.corp".to_string(),
+        "--dc".to_string(),
+        "127.0.0.1".to_string(),
+        "--dc-ip".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "--use-ldap".to_string(),
+        "-u".to_string(),
+        "operator@lab.corp".to_string(),
+        "--password".to_string(),
+        PASSWORD.to_string(),
+        "--output".to_string(),
+        sandbox.output.display().to_string(),
+    ];
+    (sandbox, common)
+}
+
+/// The one ZIP of a directory, and that it is the only file there.
+fn the_zip(dir: &Path) -> PathBuf {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names.len(),
+        1,
+        "exactly one file is written in {}: {names:?}",
+        dir.display()
+    );
+    let zip = dir.join(&names[0]);
+    assert!(names[0].ends_with(".zip"), "{names:?}");
+    zip
+}
+
+fn sorted_ce_files() -> Vec<String> {
+    let mut files: Vec<String> = CE_FILES.iter().map(|f| f.to_string()).collect();
+    files.sort();
+    files
+}
+
+/// Assert the ZIP holds the nine CE files at its root and nothing else, as
+/// BloodHound CE's File Ingest takes it, with real counts from the mock.
+fn assert_ingest_zip(zip: &Path) {
+    let mut names = entries(zip);
+    names.sort();
+    assert_eq!(names, sorted_ce_files(), "the CE files, and nothing else");
+    for file in CE_FILES {
+        let value = json_entry(zip, file);
+        assert_eq!(value["meta"]["version"], 6, "{file}");
+        assert_eq!(
+            value["meta"]["type"],
+            file.trim_end_matches(".json"),
+            "{file}"
+        );
+        let count = value["meta"]["count"].as_u64().unwrap() as usize;
+        assert_eq!(value["data"].as_array().unwrap().len(), count, "{file}");
+    }
+    assert_eq!(
+        json_entry(zip, "users.json")["meta"]["count"],
+        mock_ldap::USER_COUNT
+    );
+    assert_eq!(
+        json_entry(zip, "groups.json")["meta"]["count"],
+        mock_ldap::GROUP_COUNT
+    );
+    assert_eq!(
+        json_entry(zip, "computers.json")["meta"]["count"],
+        mock_ldap::COMPUTER_COUNT
+    );
+    assert_eq!(
+        json_entry(zip, "ous.json")["meta"]["count"],
+        mock_ldap::OU_COUNT
+    );
+    assert_eq!(
+        json_entry(zip, "domains.json")["data"][0]["Properties"]["name"],
+        "LAB.CORP"
+    );
+    // LAPS is collected with the computers: the two mock machines that use
+    // it are marked, and a LAPS reader is an edge CE understands.
+    let computers = json_entry(zip, "computers.json");
+    let laps: Vec<&str> = computers["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["Properties"]["haslaps"] == true)
+        .filter_map(|c| c["Properties"]["name"].as_str())
+        .collect();
+    assert_eq!(laps.len(), 2, "WEB01 and SQL01 use LAPS: {laps:?}");
+    assert!(
+        laps.iter()
+            .all(|n| n.starts_with("WEB01") || n.starts_with("SQL01")),
+        "{laps:?}"
+    );
+    assert!(
+        serde_json::to_string(&computers)
+            .unwrap()
+            .contains("ReadLAPSPassword"),
+        "a LAPS reader is an edge"
+    );
+    for (name, bytes) in every_entry(zip) {
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(PASSWORD),
+            "{name} leaks the password"
+        );
+    }
+}
+
+#[test]
+fn a_plain_collection_writes_the_ingest_zip_and_nothing_else() {
+    // The default: no module flag, no output flag.
+    let mock = Mock::new();
+    let (sandbox, common) = mock_sandbox(&mock);
+    let output = sandbox.inad().args(&common).output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // One file, named by convention; nothing in the working directory.
+    let zip = the_zip(&sandbox.output);
+    let name = zip.file_name().unwrap().to_str().unwrap().to_string();
+    assert!(name.starts_with("inAD-BloodHound-LAB_CORP-"), "{name}");
+    assert!(name.ends_with(".zip"), "{name}");
+    assert!(sandbox.names_in(&sandbox.cwd).is_empty());
+    assert_ingest_zip(&zip);
+
+    // The summary names the package, its digest and what to do with it.
+    for word in [
+        "status: completed",
+        "exit code: 0",
+        "BloodHound CE:",
+        &name,
+        "9 files",
+        "sha256",
+        "users.json",
+        "File Ingest",
+    ] {
+        assert!(
+            stdout.contains(word),
+            "{word} is missing from the summary:\n{stdout}"
+        );
+    }
+
+    // The session is recorded, without a session archive.
+    let id = stdout
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+    sandbox
+        .inad()
+        .args(["session", "show", &id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("completed"))
+        .stdout(predicate::str::contains("ingest ZIP"))
+        .stdout(predicate::str::contains(&name));
+    // There is nothing to re-open: the session archive needs --full-session.
+    sandbox
+        .inad()
+        .args(["analyze", "--input", &id])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("wrote only the ingest ZIP"))
+        .stderr(predicate::str::contains("--full-session"));
+
+    // An existing file is never written over.
+    let mut named = sandbox.inad();
+    named.args(&common).args(["--zip-name", "fixed.zip"]);
+    let _ = named.output().unwrap();
+    let again = sandbox
+        .inad()
+        .args(&common)
+        .args(["--zip-name", "fixed.zip"])
+        .output()
+        .unwrap();
+    assert_eq!(again.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(stderr.contains("already exists"), "{stderr}");
+    assert!(stderr.contains("--zip-name"), "{stderr}");
+    assert_eq!(
+        sandbox.names_in(&sandbox.output).len(),
+        2,
+        "the first ZIP and the one under its given name"
+    );
+    no_stale_workspaces();
+}
+
+#[test]
+fn full_session_flag_writes_the_session_archive_as_before() {
+    let mock = Mock::new();
+    let (sandbox, common) = mock_sandbox(&mock);
+    let output = sandbox
+        .inad()
+        .args(&common)
+        .args(["--full-session"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let archive = the_zip(&sandbox.output);
+    let name = archive.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("INAD-Session-LAB_CORP-"), "{name}");
+    let names = entries(&archive);
+    for required in [
+        "manifest.json",
+        "metadata/session.json",
+        "metadata/target.json",
+        "metadata/collection-status.json",
+        "logs/collection.log",
+        "reports/report.json",
+        "reports/report.md",
+        "reports/report.html",
+        "data/meta.json",
+        "data/users.json",
+        "data/groups.json",
+        "data/computers.json",
+        "data/domains.json",
+        "data/ous.json",
+        "data/containers.json",
+        "data/gpos.json",
+        "data/cas.json",
+        "data/templates.json",
+        "data/trusts.json",
+        "data/rootdse.json",
+    ] {
+        assert!(
+            names.contains(&required.to_string()),
+            "{required} missing: {names:?}"
+        );
+    }
+    // The same CE files as the ingest ZIP, under bloodhound/.
+    for file in CE_FILES {
+        assert!(names.contains(&format!("bloodhound/{file}")), "{file}");
+    }
+    // Nothing that was not asked for.
+    assert!(
+        !names.iter().any(|n| n.starts_with("exports/")),
+        "{names:?}"
+    );
+    let session = json_entry(&archive, "metadata/session.json");
+    assert_eq!(session["status"], "completed");
+    assert_eq!(session["exit_code"], 0);
+    sandbox
+        .inad()
+        .arg("session")
+        .arg("validate")
+        .arg(&archive)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("intact"));
+    no_stale_workspaces();
+}
+
+#[test]
+fn bloodhound_subcommand_writes_only_the_ingest_zip() {
+    let mock = Mock::new();
+    let (sandbox, common) = mock_sandbox(&mock);
+    let output = sandbox
+        .inad()
+        .arg("bloodhound")
+        .args(&common)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let zip = the_zip(&sandbox.output);
+    let name = zip.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("inAD-BloodHound-LAB_CORP-"), "{name}");
+    assert!(sandbox.names_in(&sandbox.cwd).is_empty());
+    assert_ingest_zip(&zip);
+
+    // Flags of the session archive are refused by name, never ignored, and
+    // nothing more is written.
+    for flags in [
+        vec!["--full-session"],
+        vec!["--analyze"],
+        vec!["--attack-paths"],
+        vec!["--kerberos"],
+        vec!["--acl"],
+        vec!["--spns"],
+        vec!["--dns"],
+        vec!["--smb"],
+        vec!["--export"],
+        vec!["--format", "csv"],
+        vec!["--all"],
+    ] {
+        let mut command = sandbox.inad();
+        command.arg("bloodhound").args(&common).args(&flags);
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{flags:?}: {stderr}");
+        assert!(
+            stderr.contains("`inad bloodhound` writes only the ingest-ready ZIP"),
+            "{flags:?}: {stderr}"
+        );
+        assert!(stderr.contains(flags[0]), "{flags:?}: {stderr}");
+        assert!(stderr.contains("--full-session"), "{flags:?}: {stderr}");
+    }
+    // `--session` has its replacement named.
+    let mut command = sandbox.inad();
+    command
+        .arg("bloodhound")
+        .args(&common)
+        .args(["--session", "abc"]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--from-session"));
+    assert_eq!(sandbox.names_in(&sandbox.output).len(), 1, "still one ZIP");
+    no_stale_workspaces();
+}
+
+#[test]
+fn bloodhound_from_session_rebuilds_the_zip_without_the_directory() {
+    let mock = Mock::new();
+    let (sandbox, common) = mock_sandbox(&mock);
+    let output = sandbox
+        .inad()
+        .args(&common)
+        .args(["--full-session"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let archive = sandbox.the_archive();
+    let id = json_entry(&archive, "metadata/session.json")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let expected_name = format!("inAD-BloodHound-LAB_CORP-{}.zip", &id[..8]);
+    let seen_before = mock.seen().searches.len();
+
+    // From the archive path, into another directory: the session's own
+    // BloodHound files, byte for byte.
+    let ingest = sandbox.cwd.join("ingest");
+    fs::create_dir(&ingest).unwrap();
+    let output = sandbox
+        .inad()
+        .args(["bloodhound", "--from-session"])
+        .arg(&archive)
+        .arg("--output")
+        .arg(&ingest)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert_eq!(sandbox.names_in(&ingest), vec![expected_name.clone()]);
+    let zip = ingest.join(&expected_name);
+    let mut names = entries(&zip);
+    names.sort();
+    assert_eq!(names, sorted_ce_files());
+    for file in CE_FILES {
+        assert_eq!(
+            entry(&zip, file),
+            entry(&archive, &format!("bloodhound/{file}")),
+            "{file} differs from what the session holds"
+        );
+    }
+    for word in [
+        "BloodHound CE:",
+        &expected_name,
+        "9 files",
+        "File Ingest",
+        "sha256",
+    ] {
+        assert!(stdout.contains(word), "{word} is missing from:\n{stdout}");
+    }
+
+    // From the session id, into the working directory.
+    let output = sandbox
+        .inad()
+        .args(["bloodhound", "--from-session", &id])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let written: Vec<String> = fs::read_dir(&sandbox.cwd)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(written, vec![expected_name.clone()]);
+
+    // Never over an existing file.
+    let output = sandbox
+        .inad()
+        .args(["bloodhound", "--from-session", &id])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("already exists"));
+
+    // An ingest ZIP is not a session: refused, with the reason.
+    let output = sandbox
+        .inad()
+        .args(["bloodhound", "--from-session"])
+        .arg(&zip)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("already is an ingest ZIP"));
+
+    // A file that is neither: refused before anything is written.
+    let output = sandbox
+        .inad()
+        .args(["bloodhound", "--from-session", "no-such-session"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+
+    // No domain controller was contacted: the directory saw no new request.
+    assert_eq!(mock.seen().searches.len(), seen_before);
+    no_stale_workspaces();
+}
+
+#[test]
+fn a_failed_module_leaves_its_file_out_of_the_ingest_zip() {
+    let mock = Mock::with(|mock| mock.fail_search = Some(("userAccountControl", 50)));
+    let (sandbox, common) = mock_sandbox(&mock);
+    let output = sandbox.inad().args(&common).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // The users module was refused: the package is written with what the
+    // other modules collected, and the run says which module failed.
+    assert_eq!(output.status.code(), Some(2), "{stdout}\n{stderr}");
+    assert!(stdout.contains("status: partial"), "{stdout}");
+    assert!(stderr.contains("failed: users"), "{stderr}");
+    assert!(stderr.contains("hint:"), "{stderr}");
+    assert!(stderr.contains("--full-session"), "{stderr}");
+    let zip = the_zip(&sandbox.output);
+    // users.json is absent: nothing is invented for a module that failed.
+    let names = entries(&zip);
+    assert!(!names.contains(&"users.json".to_string()), "{names:?}");
+    assert!(names.contains(&"groups.json".to_string()), "{names:?}");
+    no_stale_workspaces();
+}
+
+// ━━ Transport detection ━━
+
+#[test]
+fn transport_detection_names_every_port_it_tried() {
+    // Nothing forced, nothing listening on 127.0.0.1: the error says which
+    // ports were tried and what to do.
+    no_stale_workspaces();
+    let sandbox = Sandbox::new();
+    let output = sandbox
+        .inad()
+        .args([
+            "--domain",
+            "lab.corp",
+            "--dc-ip",
+            "127.0.0.1",
+            "--retries",
+            "0",
+            "--timeout",
+            "2",
+            "-u",
+            "operator@lab.corp",
+            "--password",
+            PASSWORD,
+            "--output",
+        ])
+        .arg(&sandbox.output)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(stdout.contains("status: failed"), "{stdout}");
+    assert!(stderr.contains("no ingest ZIP was written"), "{stderr}");
+    assert!(stderr.contains("[tcp-connect]"), "{stderr}");
+    assert!(
+        stderr.contains("no LDAP port accepted a connection"),
+        "{stderr}"
+    );
+    for label in [
+        "LDAPS (636)",
+        "global catalog over TLS (3269)",
+        "LDAP with StartTLS (389)",
+    ] {
+        assert!(stderr.contains(label), "{label} is not named:\n{stderr}");
+    }
+    // The plaintext catalog was left out, and the hint says where to look.
+    assert!(stderr.contains("was not tried"), "{stderr}");
+    assert!(stderr.contains("inad doctor"), "{stderr}");
+    assert!(
+        sandbox.names_in(&sandbox.output).is_empty(),
+        "a failed run writes no package"
+    );
+    assert!(sandbox.names_in(&sandbox.cwd).is_empty());
+    no_stale_workspaces();
+}
+
+#[test]
+fn transport_detection_binds_the_plaintext_catalog_only_without_a_password() {
+    // The detection only tries the well-known ports; 3268 is one a test can
+    // listen on.
+    let mock = Mock::new();
+    if mock_ldap::start_on(
+        mock.clone(),
+        std::net::SocketAddr::from(([127, 0, 0, 1], 3268)),
+    )
+    .is_err()
+    {
+        // Taken on this machine. The unit tests of the detection cover it.
+        eprintln!("TCP 3268 is in use: the detection is not exercised against it here");
+        return;
+    }
+    let sandbox = Sandbox::new();
+
+    // Without a password the first port that answers is the plaintext global
+    // catalog, after the encrypted ones.
+    let output = sandbox
+        .inad()
+        .args([
+            "--domain",
+            "lab.corp",
+            "--dc-ip",
+            "127.0.0.1",
+            "--retries",
+            "0",
+            "--no-pass",
+            "--full-session",
+            "--output",
+        ])
+        .arg(&sandbox.output)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let archive = sandbox.the_archive();
+    let target = json_entry(&archive, "metadata/target.json");
+    assert_eq!(target["transport"], "plain");
+    assert_eq!(target["port"], 3268);
+    assert_eq!(target["ldap_url"], "ldap://127.0.0.1:3268");
+    let session = json_entry(&archive, "metadata/session.json");
+    let notes = session["notes"].to_string();
+    assert!(
+        notes.contains("using plaintext global catalog (3268)"),
+        "{notes}"
+    );
+    for label in [
+        "LDAPS (636)",
+        "global catalog over TLS (3269)",
+        "LDAP with StartTLS (389)",
+    ] {
+        assert!(
+            notes.contains(label),
+            "{label} is not in the notes: {notes}"
+        );
+    }
+
+    // With a password the plaintext port is never tried, and the server
+    // never sees the credentials.
+    let elsewhere = sandbox.cwd.join("second");
+    fs::create_dir(&elsewhere).unwrap();
+    let output = sandbox
+        .inad()
+        .args([
+            "--domain",
+            "lab.corp",
+            "--dc-ip",
+            "127.0.0.1",
+            "--retries",
+            "0",
+            "-u",
+            "operator@lab.corp",
+            "--password",
+            PASSWORD,
+            "--output",
+        ])
+        .arg(&elsewhere)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("was not tried"), "{stderr}");
+    assert!(stderr.contains("--use-ldap"), "{stderr}");
+    assert!(sandbox.names_in(&elsewhere).is_empty());
+    assert!(
+        mock.seen().bind_name.is_none(),
+        "the password never reached the plaintext server"
+    );
+    no_stale_workspaces();
+}
+
+#[test]
+fn dry_run_names_the_package_and_the_transport() {
+    let sandbox = Sandbox::new();
+    let preview = |extra: &[&str]| {
+        let mut command = sandbox.inad();
+        command
+            .args(["--domain", "LAB.CORP", "--dc-ip", "192.0.2.10", "--dry-run"])
+            .args(extra);
+        String::from_utf8(command.output().unwrap().stdout).unwrap()
+    };
+    let text = preview(&[]);
+    assert!(text.contains("BloodHound CE ingest ZIP"), "{text}");
+    assert!(
+        text.contains("transport     : detected, in this order: LDAPS (636)"),
+        "{text}"
+    );
+    // The collection of a plain run is the BloodHound one.
+    for module in [
+        "ldap",
+        "adcs",
+        "trusts",
+        "gpo",
+        "users",
+        "groups",
+        "computers",
+        "ous",
+        "containers",
+    ] {
+        assert!(
+            text.contains(&format!("modules       : {module}")) || text.contains(module),
+            "{module}: {text}"
+        );
+    }
+    let text = preview(&["--full-session"]);
+    assert!(text.contains("full session archive"), "{text}");
+    let text = preview(&["--use-ldaps"]);
+    assert!(text.contains("forced with --use-ldaps"), "{text}");
+    assert!(sandbox.names_in(&sandbox.cwd).is_empty());
+    assert!(
+        !sandbox.config.join("inad.db").exists(),
+        "no session is recorded"
+    );
 }

@@ -1,7 +1,140 @@
 # Changelog
 
-All notable changes to inAD are documented here. The project version remains
-**0.1.0** throughout this development cycle.
+All notable changes to inAD are documented here.
+
+## [0.1.1] — 2026-12-27 — BloodHound CE ingest as the default output
+
+A focused release. No new dependency; the collectors are unchanged. What
+changed is how the BloodHound output is organised, what a run writes by
+default, how the LDAP transport is chosen, and how the command line reads.
+
+### Added
+
+BloodHound CE as a subsystem of its own
+
+- `src/bloodhound/` owns the whole ingest pipeline, one module per concern:
+  - `model.rs`: the CE data model (JSON format version 6) — the record types,
+    the keys CE decodes per file type, the edge kinds it has.
+  - `transform.rs`: inAD's collected data becomes the nine CE files (users,
+    groups, computers, domains, gpos, ous, containers, enterprisecas,
+    certtemplates), checked by `validate`.
+  - `ingest.rs`: packaging — a ZIP holding exactly those files, at its root,
+    for CE's *File Ingest*.
+  - `sink.rs`: the `BloodHoundSink` trait and its one implementation,
+    `ZipSink`. The seam is there for a future `HttpIngestSink`; live upload
+    is not implemented.
+  - The module depends on the object model and the error type only — not on
+    the report or the session.
+- **The ingest ZIP is the default output.** A plain collection (no module
+  flag) gathers what the nine CE files need — the domain, users, groups,
+  computers, organizational units, containers, GPOs, trusts, certificate
+  authorities and templates — and writes
+  `inAD-BloodHound-<DOMAIN>-<id8>.zip`: the nine JSON files and nothing else.
+  It is built in a temporary file, verified by reading every entry back, and
+  never overwrites an existing file.
+- **`inad bloodhound`**: the same ZIP by name. `inad bloodhound
+  --from-session <zip|id>` rebuilds it from a saved session archive without
+  contacting a domain controller: the session's own BloodHound files, byte
+  for byte (rebuilt from the stored data for a session that has none).
+- `--full-session`: the complete session archive, as 0.1.0 always wrote it.
+  It is implied by everything whose results live only in that archive:
+  `--all`, `--export`, `--format csv|txt`, `--kerberos`, `--adcs`, `--acl`,
+  `--spns`, `--analyze`, `--attack-paths`, `--discovery`, `--dns`, `--smb`.
+
+Transport detection, no new flag
+
+- Without `--use-ldaps`, `--use-ldap` or `--port`, the transport is detected:
+  LDAPS 636 → global catalog over TLS 3269 → StartTLS 389 → global catalog
+  3268. The ports are probed at once (the probe `doctor` uses); then the
+  candidates are tried in that order and the first that binds is used.
+- The plaintext global catalog is never used for a password. A server that
+  answered the bind ends the detection: a wrong password is sent once, never
+  to a second port.
+- When nothing bound, the error names every candidate with what it said,
+  and the one that got furthest with its own reason and hint.
+- A simple bind the domain controller refuses on policy grounds (LDAP
+  signing, channel binding) fails with the server's reason and an
+  actionable hint.
+- `inad doctor` walks the same candidate list, in the same order.
+
+Command line
+
+- Eight sections, in `--help` and in `cli.rs`: Target, Authentication,
+  Transport, Collection, BloodHound, Output, Performance, Safety. Every
+  option sits in one of them; nothing is loose.
+- `--bloodhound` is the explicit shortcut, under its own "BloodHound"
+  heading.
+- `-u` as the short form of `--username`.
+
+### Fixed
+
+- **LAPS was reported as absent in every run without an analysis flag.**
+  The pass that marks which computers have a LAPS password (one read-only
+  search per LAPS attribute, for its presence — never a password) ran only
+  next to `--analyze`, `--attack-paths`, `--kerberos` or `--adcs`. Without
+  one of them every computer read `haslaps: false`, also in
+  `computers.json` for BloodHound CE, with no LAPS-reader edges. It now
+  runs whenever computers are collected. Found by ingesting the new default
+  ZIP into BloodHound CE.
+
+### Changed
+
+- **Default output.** `inad --domain …` wrote `INAD-Session-…zip` in 0.1.0;
+  it now writes `inAD-BloodHound-…zip`. For the session archive add
+  `--full-session`. This is the one behaviour an existing script can notice.
+- A run that fails before anything was collected writes no ZIP (exit code 1)
+  and says why; with `--full-session` it still writes the honest failed
+  archive. A run with failed modules writes the package with what the others
+  collected (exit code 2) and lists every failure with its hint.
+- An ingest run is recorded in the session database without an archive.
+  Commands that need one (`--session`, `analyze`, `export`, `report`) say so
+  and name `--full-session`.
+- `--dry-run` names the transport and the package the run writes.
+- `inad` with no target and no module prints the help; `inad --domain X` is
+  the default collection.
+
+### Hidden (still accepted)
+
+Compatibility flags that do nothing any more, and options of features this
+version does not have, are hidden from `--help` so the help never promises
+what does not exist: `--threads`, `--no-parallel`, `--report`,
+`--save-session`, `--zip`, `--zip-include-raw`, `--read-only`,
+`--tls-verify`, `--use-kerberos`, `--use-ntlm`, `--ccache`, `--keytab`,
+`--rpc`, `--shares`. They parse as before: the first eight are accepted,
+the Kerberos and NTLM options are refused with an explanation, and
+`--rpc` / `--shares` are recorded as `not-implemented`.
+
+### Verified
+
+- 347 unit and 27 integration tests pass with Rust 1.99.1 (host), 1.89.0 and
+  1.101.0 (containers, no network); `cargo fmt --check` and
+  `cargo clippy -D warnings` clean (1.101.0); `cargo build --release`.
+- The ingest ZIP written by the release binary was uploaded as one file to a
+  fresh BloodHound CE instance of the official image: job `Complete`,
+  9 files, 0 errors, 0 warnings; the graph read back through CE's API.
+
+### Documentation
+
+- README: a three-line quickstart (collect → ingest-ready ZIP → BloodHound
+  CE File Ingest), and the default output throughout.
+- `docs/cli-reference.md`, `architecture.md`, `zip-export.md`,
+  `bloodhound-compatibility.md`, `known-limitations.md`, `testing.md`.
+
+### Not done in this release
+
+- No live upload to the BloodHound CE API (see *Planned*).
+- The transport detection was tested against a mock directory and closed
+  local ports, not against a domain controller; in particular the
+  signing and channel-binding hints were not exercised against a real
+  policy.
+
+### Planned / v0.2.0
+
+- Kerberos and NTLM (pass-the-hash) binds.
+- An ADWS (9389) collector.
+- Direct upload to the BloodHound CE API (`HttpIngestSink`).
+- Kerberoast / AS-REP / LAPS output for BloodHound CE.
+- Session diff.
 
 ## [0.1.0] — 2026-12-26 — audit, fixes and verification
 

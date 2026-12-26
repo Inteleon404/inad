@@ -1,22 +1,26 @@
 //! inAD - Active Directory Intelligence Framework.
 //!
 //! One CLI. One target configuration. Every supported AD assessment module.
-//! One session, one ZIP archive.
+//! One collection, one ZIP: the BloodHound CE ingest package by default, the
+//! full session archive with `--full-session`.
 //!
-//! Implementation status (0.1.0):
+//! Implementation status (0.1.1):
 //! - LDAP/LDAPS/StartTLS engine over `ldap3` with DNS resolution, paging,
-//!   timeouts, retries and stage-specific errors.
+//!   timeouts, retries and stage-specific errors. The transport is detected
+//!   unless it is forced: LDAPS 636, global catalog over TLS 3269, StartTLS
+//!   389, global catalog 3268.
 //! - Collectors: users, groups, computers, OUs, GPOs, containers, domain,
 //!   trusts, SPNs, CAs, certificate templates, foreign principals, schema.
 //! - Access-control analysis, Kerberos and ADCS assessments, misconfiguration
 //!   rules, attack paths, JSON/Markdown/HTML/text reports, CSV exports.
-//! - BloodHound CE JSON export (format version 6).
-//! - ZIP-only sessions with a SHA-256 manifest and verification.
+//! - BloodHound CE ingest (`bloodhound`): JSON format version 6, packaged as
+//!   a ZIP that CE's File Ingest takes as it is.
+//! - Full sessions as ZIP archives with a SHA-256 manifest and verification.
 //! - SMB/RPC: TCP reachability only. Kerberos and NTLM binds: not implemented
 //!   (requested ones are rejected with an explanation, never simulated).
 //!
 //! This file is the orchestration layer: it decides what runs, records the
-//! outcome of every module, and turns the result into one verified archive.
+//! outcome of every module, and turns the result into one verified package.
 
 mod acl;
 mod adcs;
@@ -138,13 +142,16 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli, log: &logging::LogCapture) -> Result<u8> {
     match &cli.command {
-        Some(sub) => dispatch_subcommand(sub, &cli),
+        Some(sub) => dispatch_subcommand(sub, &cli, log),
         None => {
-            if CollectionPlan::from_cli(&cli).requests_anything() {
-                run_assessment(&cli, log)
+            // What was asked for, not the default plan: `inad` on its own
+            // has nothing to do, `inad --domain X` is the default collection.
+            let asked = CollectionPlan::from_cli(&cli);
+            if asked.requests_anything() || cli.names_a_target() {
+                run_assessment(&cli, log, RunMode::Assessment)
             } else {
-                // Nothing to do: show how to use the tool instead of
-                // writing an empty archive.
+                // Nothing named: show how to use the tool instead of
+                // writing an empty package.
                 use clap::CommandFactory;
                 let _ = Cli::command().print_long_help();
                 Ok(EXIT_OK)
@@ -153,10 +160,11 @@ fn run(cli: Cli, log: &logging::LogCapture) -> Result<u8> {
     }
 }
 
-fn dispatch_subcommand(sub: &SubCommand, cli: &Cli) -> Result<u8> {
+fn dispatch_subcommand(sub: &SubCommand, cli: &Cli, log: &logging::LogCapture) -> Result<u8> {
     match sub {
         SubCommand::Profile(action) => commands::profile(action, cli),
         SubCommand::Session(action) => commands::session(action, cli),
+        SubCommand::Bloodhound(args) => commands::bloodhound(args, cli, log),
         SubCommand::Doctor(args) => commands::doctor(args, cli),
         SubCommand::Analyze(args) => commands::analyze(args),
         SubCommand::Export(args) => commands::export(args),
@@ -283,8 +291,8 @@ fn resolve_credentials(cli: &Cli) -> Result<(Credential, CredentialSource)> {
     Ok((cred, source))
 }
 
-/// Where archives are written: `--output`, else the current directory.
-fn output_directory(cli: &Cli) -> Result<PathBuf> {
+/// Where the ZIP of a run is written: `--output`, else the current directory.
+pub(crate) fn output_directory(cli: &Cli) -> Result<PathBuf> {
     Ok(cli
         .output
         .clone()
@@ -318,19 +326,17 @@ fn validate_archive_name(name: &str) -> Result<()> {
 /// to the same rules as the command line: nothing unsupported is ignored.
 fn validate_request(cli: &Cli, cfg: &Config, plan: &CollectionPlan) -> Result<()> {
     let kerberos = || {
-        InadError::InvalidInput(
+        InadError::InvalidInput(format!(
             "Kerberos authentication (--use-kerberos, --ccache, --keytab, or use_kerberos / ccache / \
-             keytab in a profile) is not implemented in inAD 0.1.0. Use a username with a password, \
-             or --no-pass for an anonymous bind."
-                .to_string(),
-        )
+             keytab in a profile) is not implemented in inAD {INAD_VERSION}. Use a username with a \
+             password, or --no-pass for an anonymous bind."
+        ))
     };
     let ntlm = || {
-        InadError::InvalidInput(
+        InadError::InvalidInput(format!(
             "NTLM authentication (--use-ntlm, or use_ntlm in a profile) is not implemented in inAD \
-             0.1.0. Use a username with a password, or --no-pass for an anonymous bind."
-                .to_string(),
-        )
+             {INAD_VERSION}. Use a username with a password, or --no-pass for an anonymous bind."
+        ))
     };
     if cfg.use_kerberos || cfg.ccache.is_some() || cfg.keytab.is_some() {
         return Err(kerberos());
@@ -350,8 +356,9 @@ fn validate_request(cli: &Cli, cfg: &Config, plan: &CollectionPlan) -> Result<()
         Some("ntlm") => return Err(ntlm()),
         Some(other) => {
             return Err(InadError::InvalidInput(format!(
-                "--auth {other}: unknown authentication method. The one inAD 0.1.0 implements is a \
-                 simple bind over LDAP (--auth ldap); Kerberos and NTLM are not implemented"
+                "--auth {other}: unknown authentication method. The one inAD {INAD_VERSION} \
+                 implements is a simple bind over LDAP (--auth ldap); Kerberos and NTLM are not \
+                 implemented"
             )));
         }
     }
@@ -593,6 +600,28 @@ fn module_delay(cfg: &Config) {
     }
 }
 
+/// The BloodHound files a collection supports, from the outcome of its
+/// modules: nothing is built from a module that failed.
+pub(crate) fn bloodhound_kinds(succeeded: &impl Fn(&str) -> bool) -> Vec<bloodhound::Kind> {
+    use bloodhound::Kind;
+    let mut kinds = Vec::new();
+    let mut add = |ok: bool, kind: Kind| {
+        if ok {
+            kinds.push(kind);
+        }
+    };
+    add(succeeded("ldap"), Kind::Domain);
+    add(succeeded("users"), Kind::Users);
+    add(succeeded("groups"), Kind::Groups);
+    add(succeeded("computers"), Kind::Computers);
+    add(succeeded("ous"), Kind::Ous);
+    add(succeeded("containers"), Kind::Containers);
+    add(succeeded("gpo"), Kind::Gpos);
+    add(succeeded("adcs"), Kind::Cas);
+    add(succeeded("adcs"), Kind::Templates);
+    kinds
+}
+
 /// Whether a module needs an LDAP session.
 fn module_needs_ldap(name: &str) -> bool {
     matches!(
@@ -624,6 +653,35 @@ fn exit_code_for(status: &str, was_interrupted: bool) -> u8 {
         "completed" => EXIT_OK,
         "partial" => EXIT_PARTIAL,
         _ => EXIT_FAILED,
+    }
+}
+
+/// How a run was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunMode {
+    /// `inad …`: the output follows the flags.
+    Assessment,
+    /// `inad bloodhound …`: always the ingest-ready ZIP.
+    Bloodhound,
+}
+
+/// What a run writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    /// One ZIP holding only the BloodHound CE files.
+    Ingest,
+    /// The complete session archive.
+    FullSession,
+}
+
+/// The output of a new collection: the ingest ZIP, unless something only
+/// the session archive holds is asked for. `inad bloodhound` always writes
+/// the ingest ZIP.
+fn output_mode(cli: &Cli, plan: &CollectionPlan, mode: RunMode) -> OutputMode {
+    if mode == RunMode::Bloodhound || !cli.asks_for_full_session(plan) {
+        OutputMode::Ingest
+    } else {
+        OutputMode::FullSession
     }
 }
 
@@ -726,10 +784,12 @@ fn static_limitations() -> Vec<String> {
     ]
 }
 
-/// Everything a running session accumulates before it is archived.
+/// Everything a running session accumulates before it is packaged.
 struct SessionRun<'a> {
     ws: archive::Workspace,
     output_dir: PathBuf,
+    /// What the run writes; decided before anything is collected.
+    output: OutputMode,
     session: SessionInfo,
     target: TargetInfo,
     modules: CollectionStatus,
@@ -740,6 +800,11 @@ struct SessionRun<'a> {
     rootdse: Option<ldap::RootDse>,
     referrals_seen: usize,
     bloodhound_files: Vec<String>,
+    /// The BloodHound export of this run, validated: stored in the session
+    /// archive, or packaged as the ingest ZIP.
+    bloodhound_export: Option<bloodhound::BloodhoundExport>,
+    /// The ingest package once it is written.
+    ingest: Option<IngestOutcome>,
     data_files: Vec<String>,
     export_files: Vec<String>,
     limitations: Vec<String>,
@@ -748,12 +813,23 @@ struct SessionRun<'a> {
     log: &'a logging::LogCapture,
 }
 
+/// The ingest package a run wrote.
+struct IngestOutcome {
+    delivered: bloodhound::Delivered,
+    /// The files it holds, with their object counts.
+    files: Vec<(String, usize)>,
+    /// What the transform could not represent; the session archive keeps
+    /// these as notes, the terminal gets them here.
+    warnings: Vec<String>,
+}
+
 impl<'a> SessionRun<'a> {
     // Everything the run needs up front; see the struct for the meaning.
     #[allow(clippy::too_many_arguments)]
     fn new(
         ws: archive::Workspace,
         output_dir: PathBuf,
+        output: OutputMode,
         session_id: &str,
         domain: &str,
         requested: Vec<String>,
@@ -803,12 +879,15 @@ impl<'a> SessionRun<'a> {
             },
             ws,
             output_dir,
+            output,
             discovery: None,
             analysis: None,
             acl_summary: None,
             rootdse: None,
             referrals_seen: 0,
             bloodhound_files: Vec::new(),
+            bloodhound_export: None,
+            ingest: None,
             data_files: Vec::new(),
             export_files: Vec::new(),
             limitations: static_limitations(),
@@ -869,23 +948,7 @@ impl<'a> SessionRun<'a> {
 
     /// The BloodHound files that can be built from what was collected.
     fn bloodhound_kinds(&self) -> Vec<bloodhound::Kind> {
-        use bloodhound::Kind;
-        let mut kinds = Vec::new();
-        let mut add = |ok: bool, kind: Kind| {
-            if ok {
-                kinds.push(kind);
-            }
-        };
-        add(self.module_succeeded("ldap"), Kind::Domain);
-        add(self.module_succeeded("users"), Kind::Users);
-        add(self.module_succeeded("groups"), Kind::Groups);
-        add(self.module_succeeded("computers"), Kind::Computers);
-        add(self.module_succeeded("ous"), Kind::Ous);
-        add(self.module_succeeded("containers"), Kind::Containers);
-        add(self.module_succeeded("gpo"), Kind::Gpos);
-        add(self.module_succeeded("adcs"), Kind::Cas);
-        add(self.module_succeeded("adcs"), Kind::Templates);
-        kinds
+        bloodhound_kinds(&|name| self.module_succeeded(name))
     }
 
     /// Collected data, CSV exports and the session log.
@@ -1037,20 +1100,23 @@ impl<'a> SessionRun<'a> {
         self.write_log()
     }
 
-    /// Whether anything collectable ended up in the archive.
+    /// Whether anything collectable ended up in the output: a data file or
+    /// a BloodHound file of the archive, or the export of an ingest ZIP.
     fn has_data(&self) -> bool {
-        !(self.data_files.is_empty() && self.bloodhound_files.is_empty())
+        !(self.data_files.is_empty()
+            && self.bloodhound_files.is_empty()
+            && self.bloodhound_export.is_none())
     }
 }
 
-/// Finalise a session: compute its status and exit code, write metadata,
-/// reports and log, and publish the verified archive.
+/// Finalise a session: compute its status and exit code, write what the run
+/// was asked for - the session archive, or the ingest ZIP - and record it.
 fn finish(
     mut run: SessionRun,
     store: Option<&storage::SessionStore>,
     cli: &Cli,
     was_interrupted: bool,
-) -> Result<(archive::ArchiveOutcome, u8)> {
+) -> Result<u8> {
     let csv = cli.export || cli.format == Some(OutputFormat::Csv);
     let txt = cli.format == Some(OutputFormat::Txt);
     let findings: Vec<rules::Finding> = run
@@ -1058,7 +1124,11 @@ fn finish(
         .as_ref()
         .map(|a| a.findings.clone())
         .unwrap_or_default();
-    run.write_data_outputs(csv, &findings)?;
+    // The collected data and the reports live in the session archive; the
+    // ingest ZIP holds the BloodHound files and nothing else.
+    if run.output == OutputMode::FullSession {
+        run.write_data_outputs(csv, &findings)?;
+    }
     run.collect_dynamic_limitations();
 
     run.modules.refresh();
@@ -1066,11 +1136,15 @@ fn finish(
     run.modules.finished_at = Some(now.clone());
     run.session.finished_at = Some(now);
     run.session.status = run.modules.status.clone();
+    let package = match run.output {
+        OutputMode::FullSession => "the archive",
+        OutputMode::Ingest => "the ingest ZIP",
+    };
     if was_interrupted {
-        run.note(
+        run.note(format!(
             "interrupted (SIGINT/SIGTERM): modules without a result are recorded as failed; \
-             the archive holds what was collected before the interrupt",
-        );
+             {package} holds what was collected before the interrupt"
+        ));
     }
     if run.session.status != "failed" && !run.has_data() {
         run.note(
@@ -1082,32 +1156,84 @@ fn finish(
     }
     let exit_code = exit_code_for(&run.session.status, was_interrupted);
     run.session.exit_code = Some(i32::from(exit_code));
-    run.write_reports(txt)?;
+    let session_id = run.id().to_string();
+    let status = match run.session.status.as_str() {
+        "completed" => storage::SessionStatus::Completed,
+        "partial" => storage::SessionStatus::Partial,
+        _ => storage::SessionStatus::Failed,
+    };
 
+    match run.output {
+        OutputMode::FullSession => {
+            run.write_reports(txt)?;
+            let name = cli
+                .zip_name
+                .clone()
+                .unwrap_or_else(|| archive::archive_name(&run.session.domain, run.id()));
+            let out = run.output_dir.join(name);
+            let outcome = archive::finalize(&run.ws, &out, &session_id, INAD_VERSION)?;
+            if let Some(store) = store {
+                store.set_archive(&session_id, &outcome.path)?;
+                store.finish(&session_id, status, Some(&run.session.notes.join("; ")))?;
+            }
+            if !cli.quiet {
+                print_summary(&run, &outcome);
+            }
+        }
+        OutputMode::Ingest => {
+            write_ingest(&mut run, cli)?;
+            if let Some(store) = store {
+                store.finish(&session_id, status, Some(&run.session.notes.join("; ")))?;
+            }
+            if cli.quiet {
+                // No summary: what could not be represented is still said.
+                for warning in run.ingest.iter().flat_map(|ingest| &ingest.warnings) {
+                    eprintln!("inAD warning: bloodhound: {warning}");
+                }
+            } else {
+                print_ingest_summary(&run, run.ingest.as_ref());
+            }
+        }
+    }
+    Ok(exit_code)
+}
+
+/// The ingest ZIP of a run: the BloodHound files exactly as they were
+/// validated, named by convention or with `--zip-name`. Nothing is written
+/// when the run failed before there was something to deliver.
+fn write_ingest(run: &mut SessionRun, cli: &Cli) -> Result<()> {
+    let Some(export) = run.bloodhound_export.take() else {
+        return Ok(());
+    };
+    if run.session.status == "failed" {
+        run.note("no ingest ZIP was written: the session failed");
+        return Ok(());
+    }
     let name = cli
         .zip_name
         .clone()
-        .unwrap_or_else(|| archive::archive_name(&run.session.domain, run.id()));
-    let out = run.output_dir.join(name);
-    let session_id = run.id().to_string();
-    let outcome = archive::finalize(&run.ws, &out, &session_id, INAD_VERSION)?;
-    if let Some(store) = store {
-        store.set_archive(&session_id, &outcome.path)?;
-        let status = match run.session.status.as_str() {
-            "completed" => storage::SessionStatus::Completed,
-            "partial" => storage::SessionStatus::Partial,
-            _ => storage::SessionStatus::Failed,
-        };
-        store.finish(&session_id, status, Some(&run.session.notes.join("; ")))?;
-    }
-    if !cli.quiet {
-        print_summary(&run, &outcome);
-    }
-    Ok((outcome, exit_code))
+        .unwrap_or_else(|| bloodhound::ingest_name(&run.session.domain, run.id()));
+    let path = run.output_dir.join(name);
+    let sink = bloodhound::ZipSink::new(&path);
+    let delivered = bloodhound::ingest(&export, &sink)?;
+    let files = export
+        .files
+        .iter()
+        .map(|file| (file.name.clone(), file.objects))
+        .collect();
+    let warnings = export.warnings.clone();
+    tracing::info!(path = %delivered.location, files = delivered.files, "ingest ZIP written");
+    run.note(format!("ingest zip: {}", delivered.location));
+    run.ingest = Some(IngestOutcome {
+        delivered,
+        files,
+        warnings,
+    });
+    Ok(())
 }
 
-/// Print what happened, including every failure with its hint.
-fn print_summary(run: &SessionRun, outcome: &archive::ArchiveOutcome) {
+/// The modules and their outcome, as both summaries list them.
+fn print_modules(run: &SessionRun) {
     let exit = run.session.exit_code.unwrap_or(i32::from(EXIT_FAILED));
     println!(
         "session {}  status: {}  exit code: {}",
@@ -1122,13 +1248,10 @@ fn print_summary(run: &SessionRun, outcome: &archive::ArchiveOutcome) {
             .unwrap_or_default();
         println!("  {:<12} {}", m.status, m.module.clone() + &objects);
     }
-    println!(
-        "archive: {} ({} files, {} bytes)",
-        outcome.path.display(),
-        outcome.files,
-        outcome.bytes
-    );
-    println!("sha256:  {}", outcome.sha256);
+}
+
+/// Every failed module with its hint, on stderr. Whether one was printed.
+fn print_failures(run: &SessionRun) -> bool {
     let mut printed_hint = false;
     for m in run.modules.modules.iter().filter(|m| m.status == "failed") {
         if let Some(error) = &m.error {
@@ -1139,8 +1262,59 @@ fn print_summary(run: &SessionRun, outcome: &archive::ArchiveOutcome) {
             printed_hint = true;
         }
     }
-    if printed_hint && run.session.status != "failed" {
+    printed_hint
+}
+
+/// Print what a run wrote to the session archive, including every failure
+/// with its hint.
+fn print_summary(run: &SessionRun, outcome: &archive::ArchiveOutcome) {
+    print_modules(run);
+    println!(
+        "archive: {} ({} files, {} bytes)",
+        outcome.path.display(),
+        outcome.files,
+        outcome.bytes
+    );
+    println!("sha256:  {}", outcome.sha256);
+    if print_failures(run) && run.session.status != "failed" {
         eprintln!("archive written with the modules that succeeded");
+    }
+    if run.analysis.is_none() && run.session.status != "failed" {
+        eprintln!(
+            "reports hold the inventories only: --analyze, --attack-paths, --kerberos and --adcs \
+             add findings to the session archive"
+        );
+    }
+}
+
+/// Print what a run wrote to the ingest ZIP, including every failure with
+/// its hint.
+fn print_ingest_summary(run: &SessionRun, ingest: Option<&IngestOutcome>) {
+    print_modules(run);
+    match ingest {
+        Some(ingest) => {
+            let delivered = &ingest.delivered;
+            println!("BloodHound CE: {}", delivered.location);
+            println!(
+                "             {} files, {} bytes",
+                delivered.files, delivered.bytes
+            );
+            println!("sha256:       {}", delivered.sha256);
+            for (name, objects) in &ingest.files {
+                println!("  {name} ({objects} objects)");
+            }
+            println!("next: in BloodHound CE open Administration > File Ingest and upload the ZIP");
+            for warning in &ingest.warnings {
+                eprintln!("warning: bloodhound: {warning}");
+            }
+        }
+        None => eprintln!("no ingest ZIP was written"),
+    }
+    if print_failures(run) && run.session.status != "failed" {
+        eprintln!(
+            "the ingest ZIP holds what the modules that succeeded collected; --full-session \
+             writes the session archive with the report of every module"
+        );
     }
 }
 
@@ -1180,7 +1354,7 @@ fn run_analysis(run: &mut SessionRun, plan: &CollectionPlan, force: bool) -> Res
         module_ok(&mut run.modules, "kerberos", started, Some(count));
         run.write_data_file("kerberos.json", &analysis.kerberos)?;
     }
-    if plan.adcs || force {
+    if plan.assess_adcs || force {
         module_ok(
             &mut run.modules,
             "adcs",
@@ -1219,46 +1393,44 @@ fn run_analysis(run: &mut SessionRun, plan: &CollectionPlan, force: bool) -> Res
     Ok(())
 }
 
-/// Export the BloodHound CE files for everything that was collected, and
-/// refuse to store them when they do not pass validation.
+/// Build the BloodHound CE files for everything that was collected, and
+/// refuse them when they do not pass validation. A session archive stores
+/// them under `bloodhound/`; an ingest run keeps them for its ZIP.
 fn run_bloodhound(run: &mut SessionRun) -> Result<()> {
     let kinds = run.bloodhound_kinds();
     if kinds.is_empty() {
         return Ok(());
     }
     let started = Instant::now();
-    let bh = bloodhound::export(&run.snapshot, &kinds);
-    let problems = bloodhound::validate(&bh);
-    if !problems.is_empty() {
-        module_failed(
-            &mut run.modules,
-            "bloodhound",
-            started,
-            failure(
-                "export",
-                format!(
-                    "the BloodHound export did not pass validation: {}",
-                    problems.join("; ")
+    let bh = match bloodhound::build(&run.snapshot, &kinds) {
+        Ok(bh) => bh,
+        Err(problems) => {
+            module_failed(
+                &mut run.modules,
+                "bloodhound",
+                started,
+                failure(
+                    "export",
+                    format!("the BloodHound export did not pass validation: {problems}"),
+                    "this is an inAD defect; please report it",
                 ),
-                "this is an inAD defect; please report it",
-            ),
-        );
-        return Ok(());
-    }
-    for file in &bh.files {
-        let name = format!("bloodhound/{}", file.name);
-        run.ws.write(&name, &file.bytes)?;
-        run.bloodhound_files.push(name);
-    }
+            );
+            return Ok(());
+        }
+    };
     for warning in &bh.warnings {
         run.note(format!("bloodhound: {warning}"));
     }
-    module_ok(
-        &mut run.modules,
-        "bloodhound",
-        started,
-        Some(bh.files.len()),
-    );
+    if run.output == OutputMode::FullSession {
+        for file in &bh.files {
+            let name = format!("bloodhound/{}", file.name);
+            run.ws.write(&name, &file.bytes)?;
+            run.bloodhound_files.push(name);
+        }
+    }
+    let files = bh.files.len();
+    run.bloodhound_export = Some(bh);
+    module_ok(&mut run.modules, "bloodhound", started, Some(files));
     Ok(())
 }
 
@@ -1381,6 +1553,10 @@ fn collect_ldap(
         }
     }
 
+    // The transport is detected unless it was forced: LDAPS 636, global
+    // catalog over TLS 3269, StartTLS 389, then the plaintext global catalog
+    // when no password is sent.
+    let forced = cfg.use_ldaps || cfg.use_ldap || cfg.port.is_some();
     let mut target = LdapTarget::new(&choice.host, ldap_transport(cfg), ldap_port(cfg, &choice));
     if let Some(ip) = choice.ip {
         target.addresses = vec![ip];
@@ -1396,10 +1572,6 @@ fn collect_ldap(
 
     run.target.dc = Some(choice.host.clone());
     run.target.dc_ip = choice.ip.map(|ip| ip.to_string());
-    run.target.port = target.port;
-    run.target.transport = target.transport.key().to_string();
-    run.target.ldap_url = Some(target.url());
-    run.target.tls_verified = (target.transport != Transport::Plain).then_some(target.tls.verify);
     run.target.authentication = AuthInfo {
         method: if cred.no_pass {
             "anonymous"
@@ -1414,23 +1586,51 @@ fn collect_ldap(
     if let Some(password) = cred.password.reveal().filter(|p| !p.is_empty()) {
         run.secrets.push(password.to_string());
     }
-    tracing::info!(url = %target.url(), dc_source = choice.source, "opening LDAP session");
-
-    let connect_plan = ConnectPlan {
-        target,
-        allow_plain: cfg.use_ldap,
+    let nameserver = cfg.nameserver.as_deref();
+    let (result, trace) = if forced {
+        let plan = ConnectPlan {
+            target: target.clone(),
+            allow_plain: cfg.use_ldap,
+        };
+        run.target.port = target.port;
+        run.target.transport = target.transport.key().to_string();
+        run.target.ldap_url = Some(target.url());
+        tracing::info!(url = %target.url(), dc_source = choice.source, "opening LDAP session");
+        LdapEngine::connect_traced(&plan, &domain, cred, nameserver)
+    } else {
+        tracing::info!(host = %choice.host, dc_source = choice.source, "detecting the LDAP transport");
+        let candidates = ldap::auto_candidates(choice.port);
+        let (result, detection) =
+            ldap::connect_auto(&target, &domain, cred, nameserver, &candidates);
+        if let Some(endpoint) = detection.reached {
+            let used = LdapTarget::new(&choice.host, endpoint.transport, Some(endpoint.port));
+            run.target.port = used.port;
+            run.target.transport = used.transport.key().to_string();
+            run.target.ldap_url = Some(used.url());
+        }
+        if detection.chosen.is_some() || !detection.attempts.is_empty() {
+            let mut said = Vec::new();
+            if let Some(chosen) = detection.chosen {
+                said.push(format!("using {}", chosen.label()));
+            }
+            let tried = detection.describe();
+            if !tried.is_empty() {
+                said.push(tried);
+            }
+            run.note(format!("LDAP transport detection: {}", said.join("; ")));
+        }
+        (result, detection.trace)
     };
-    let (result, trace) =
-        LdapEngine::connect_traced(&connect_plan, &domain, cred, cfg.nameserver.as_deref());
     run.target.resolved_addresses = trace.resolved.clone();
     if trace.starttls_fell_back_to_plain {
         run.note(
             "the server does not offer StartTLS on this port; the session continued without \
-             encryption because --use-ldap was given",
+             encryption because nothing secret is sent or --use-ldap was given",
         );
         run.target.transport = Transport::Plain.key().to_string();
         run.target.tls_verified = None;
     }
+    run.target.tls_verified = (run.target.transport != "plain").then_some(target.tls.verify);
     let mut engine = match result {
         Ok(engine) => engine,
         Err(e) => {
@@ -1504,7 +1704,9 @@ fn collect_ldap(
         || plan.containers
         || plan.adcs
         || plan.acl;
-    let analyze_requested = plan.kerberos || plan.adcs || plan.analyze || plan.attack_paths;
+    // The AD CS assessment is asked for with `--adcs`; the authorities and
+    // templates are collected whenever `adcs` is set, as the ingest files
+    // need them.
 
     let mut collector = objects::Collector::new(&mut engine);
     let outcome: Result<()> = (|| {
@@ -1557,7 +1759,11 @@ fn collect_ldap(
                 set_objects(&mut run.modules, "computers", computers.len());
                 run.snapshot.computers = computers;
             }
-            if run.module_succeeded("computers") && analyze_requested {
+            // Which computers use LAPS rides with the computers, in every
+            // run: `has_laps` is a field of a computer and, through it, a
+            // LAPS reader becomes an access-control relationship. Without
+            // this pass every computer would read as "no LAPS".
+            if run.module_succeeded("computers") {
                 if let Some(laps) = module!(run, cfg, "laps", collector.laps_enabled_computers()) {
                     let marked = objects::apply_laps(&mut run.snapshot, &laps);
                     set_objects(&mut run.modules, "laps", marked);
@@ -1651,7 +1857,7 @@ fn collect_ldap(
             ));
         }
         if !run.snapshot.is_empty()
-            && (plan.kerberos || plan.adcs || plan.analyze || plan.attack_paths)
+            && (plan.kerberos || plan.assess_adcs || plan.analyze || plan.attack_paths)
         {
             run_analysis(run, plan, false)?;
         }
@@ -1797,14 +2003,30 @@ fn collect(
     Ok(())
 }
 
-/// Run an assessment and write its archive.
-fn run_assessment(cli: &Cli, log: &logging::LogCapture) -> Result<u8> {
+/// Run an assessment: collect, then write the ingest ZIP or the session
+/// archive.
+pub(crate) fn run_assessment(cli: &Cli, log: &logging::LogCapture, mode: RunMode) -> Result<u8> {
     let swept = archive::sweep_stale_workspaces();
     if swept > 0 {
         tracing::debug!(count = swept, "removed stale temporary workspaces");
     }
     let cfg = resolve_config(cli)?;
-    let plan = CollectionPlan::from_cli(cli);
+    // A new collection with no module flag is the BloodHound collection. A
+    // re-opened session keeps the modules it is given and always writes the
+    // session archive: that is what `--session` is for.
+    let reopening = cli.session.is_some();
+    let plan = if reopening {
+        CollectionPlan::from_cli(cli)
+    } else {
+        CollectionPlan::for_run(cli)
+    };
+    let output = if mode == RunMode::Bloodhound {
+        OutputMode::Ingest
+    } else if reopening {
+        OutputMode::FullSession
+    } else {
+        output_mode(cli, &plan, mode)
+    };
     let scope = resolve_scope(cli, true)?;
     let output_dir = output_directory(cli)?;
     validate_request(cli, &cfg, &plan)?;
@@ -1823,7 +2045,7 @@ fn run_assessment(cli: &Cli, log: &logging::LogCapture) -> Result<u8> {
         )));
     }
     // A re-opened session carries its own target; a new one must name a domain.
-    if cli.session.is_none() {
+    if !reopening {
         let needs_domain = plan.discovery || plan.dns || plan.needs_ldap();
         if needs_domain
             && cfg
@@ -1845,8 +2067,21 @@ fn run_assessment(cli: &Cli, log: &logging::LogCapture) -> Result<u8> {
     }
 
     if cli.dry_run {
-        let preview =
-            scope::DryRunPreview::build(&cfg, &plan, &scope, &output_dir, cfg.format.as_str());
+        let package = match output {
+            OutputMode::Ingest => {
+                "BloodHound CE ingest ZIP (inAD-BloodHound-<domain>-<id>.zip); --full-session \
+                 writes the session archive instead"
+            }
+            OutputMode::FullSession => "full session archive (INAD-Session-<domain>-<id>.zip)",
+        };
+        let preview = scope::DryRunPreview::build(
+            &cfg,
+            &plan,
+            &scope,
+            &output_dir,
+            cfg.format.as_str(),
+            package,
+        );
         if cli.format == Some(OutputFormat::Json) {
             print_json(&preview)?;
         } else {
@@ -1894,6 +2129,7 @@ fn run_assessment(cli: &Cli, log: &logging::LogCapture) -> Result<u8> {
     let mut run = SessionRun::new(
         ws,
         output_dir,
+        output,
         &session_id,
         &domain,
         requested,
@@ -1903,7 +2139,7 @@ fn run_assessment(cli: &Cli, log: &logging::LogCapture) -> Result<u8> {
     )?;
     if let Err(e) = collect(&mut run, cli, &cfg, &plan, &scope, credentials.as_ref()) {
         // Writing into the workspace failed. Every module without an outcome
-        // gets that reason; the archive is still attempted so the operator
+        // gets that reason; the package is still attempted so the operator
         // receives whatever exists.
         tracing::error!(error = %e, "collection stopped early");
         run.note(format!("collection stopped early: {e}"));
@@ -1920,7 +2156,7 @@ fn run_assessment(cli: &Cli, log: &logging::LogCapture) -> Result<u8> {
         }
     }
     match finish(run, store.as_ref(), cli, interrupted()) {
-        Ok((_, code)) => Ok(code),
+        Ok(code) => Ok(code),
         Err(e) => {
             record_unarchived(&store, &session_id, &e);
             Err(e)
@@ -1928,7 +2164,7 @@ fn run_assessment(cli: &Cli, log: &logging::LogCapture) -> Result<u8> {
     }
 }
 
-/// Mark a session in the database as failed when its archive could not be
+/// Mark a session in the database as failed when its package could not be
 /// written.
 fn record_unarchived(store: &Option<storage::SessionStore>, session_id: &str, error: &InadError) {
     if let Some(store) = store {
@@ -1996,6 +2232,7 @@ fn reopen_session(
     let mut run = SessionRun::new(
         ws,
         output_dir,
+        OutputMode::FullSession,
         &session_id,
         &loaded.session.domain,
         requested,
@@ -2035,7 +2272,7 @@ fn reopen_session(
         record_unarchived(&store, &session_id, &e);
         return Err(e);
     }
-    finish(run, store.as_ref(), cli, false).map(|(_, code)| code)
+    finish(run, store.as_ref(), cli, false)
 }
 
 #[cfg(test)]

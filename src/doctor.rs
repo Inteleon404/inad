@@ -295,19 +295,20 @@ fn tcp_check(
         Status::Ok,
         String::new(),
     );
-    match ldap::connect_tcp(addresses, port, timeout, 0) {
-        Ok(stream) => {
-            let _ = stream.set_nodelay(true);
+    // The same probe the transport detection of a collection uses.
+    let probed = ldap::probe_ports(addresses, &[port], timeout)
+        .pop()
+        .map(|(_, result)| result)
+        .unwrap_or_else(|| {
+            Err(ldap::LdapError::Tcp {
+                attempts: 1,
+                reasons: "the probe returned no result".to_string(),
+            })
+        });
+    match probed {
+        Ok(peer) => {
             check.summary = format!("open ({} ms)", started.elapsed().as_millis());
-            check.detail = vec![format!(
-                "{}:{} on {}",
-                host,
-                port,
-                stream
-                    .peer_addr()
-                    .map(|a| a.ip().to_string())
-                    .unwrap_or_default()
-            )];
+            check.detail = vec![format!("{}:{} on {}", host, port, peer.ip())];
             if matches!(port, 88 | 445 | 135 | 53) {
                 check
                     .detail
@@ -818,114 +819,98 @@ fn network_checks(
         report.checks.push(check);
     }
 
-    // ━━ LDAP: LDAPS, StartTLS, then Global Catalog as a last resort ━━
+    // ━━ LDAP: the candidates a collection tries, in its order ━━
     let domain_for_bind = domain.clone().unwrap_or_default();
     let hostname_for_tls = if dc.parse::<IpAddr>().is_ok() {
         dc_ip.as_deref().unwrap_or(&dc).to_string()
     } else {
         dc.clone()
     };
-    let mut connected: Option<LdapEngine> = None;
-    let attempt = |connected: &mut Option<LdapEngine>,
-                   transport: Transport,
-                   port: u16,
-                   label: &str,
-                   allow_plain: bool| {
-        ldap_attempt(
-            connected,
-            transport,
-            port,
-            label,
-            allow_plain,
-            &target_addresses,
-            &hostname_for_tls,
-            &domain_for_bind,
-            cred,
-            tls,
-            cli.nameserver.as_deref(),
-            timeout,
-        )
-    };
     let has_secret = cred.as_ref().is_some_and(|c| c.password.is_set());
-    if open(636) {
-        report.checks.push(attempt(
-            &mut connected,
-            Transport::Ldaps,
-            636,
-            "LDAPS (636)",
-            false,
-        ));
-    } else {
-        report.checks.push(Check::new(
-            "ldap",
-            "LDAPS (636)",
-            Status::Skip,
-            "skipped: port 636 is not reachable",
-        ));
-    }
-    if connected.is_none() && open(389) {
-        // As a collection would: with --use-ldap, a refused StartTLS
-        // operation is followed by a plaintext session on the same port.
-        let mut check = attempt(
-            &mut connected,
-            Transport::StartTls,
-            389,
-            "LDAP + StartTLS (389)",
-            cli.use_ldap,
-        );
-        if check.status == Status::Ok
-            && connected
-                .as_ref()
-                .is_some_and(|e| e.transport == Transport::Plain)
-        {
-            check.status = Status::Warn;
-            check.summary = format!("{}; plaintext, as --use-ldap allows", check.summary);
-            check.hint = Some(
-                "prefer LDAPS (636), or allow the StartTLS extended operation on 389".to_string(),
-            );
+    let mut connected: Option<LdapEngine> = None;
+    let mut session_attempted = false;
+    let mut ldap_checks: Vec<(ldap::Endpoint, Check)> = Vec::new();
+    for endpoint in ldap::AUTO_ENDPOINTS {
+        if connected.is_some() {
+            break;
         }
-        report.checks.push(check);
-    } else if connected.is_none() {
-        report.checks.push(Check::new(
-            "ldap",
-            "LDAP + StartTLS (389)",
-            Status::Skip,
-            "skipped: port 389 is not reachable",
-        ));
-    }
-    if connected.is_none() && (open(3269) || (open(3268) && !has_secret)) {
-        if open(3269) {
-            report.checks.push(attempt(
-                &mut connected,
-                Transport::Ldaps,
-                3269,
-                "Global catalog over TLS (3269)",
-                false,
-            ));
+        let label = endpoint.label();
+        // Exactly as a collection decides: a password goes over a plaintext
+        // connection only when --use-ldap was given.
+        let permitted = endpoint.transport != Transport::Plain || !has_secret || cli.use_ldap;
+        let check = if !open(endpoint.port) {
+            Check::new(
+                "ldap",
+                label,
+                Status::Skip,
+                format!("skipped: port {} is not reachable", endpoint.port),
+            )
+        } else if !permitted {
+            Check::new(
+                "ldap",
+                label,
+                Status::Skip,
+                "skipped: a password is never sent over a plaintext connection \
+                 (--use-ldap allows it)",
+            )
         } else {
-            let mut check = attempt(
+            session_attempted = true;
+            // As a collection would: with --use-ldap, a refused StartTLS
+            // operation is followed by a plaintext session on the same port.
+            let allow_plain =
+                cli.use_ldap || (endpoint.transport == Transport::Plain && !has_secret);
+            ldap_attempt(
                 &mut connected,
-                Transport::Plain,
-                3268,
-                "Global catalog, plaintext (3268)",
-                true,
-            );
-            check.status = Status::Warn;
-            check.detail.push(
-                "no encrypted LDAP port is reachable: this connection is plaintext".to_string(),
-            );
-            check.hint = Some(
-                "open TCP 636 (LDAPS) or allow the StartTLS extended operation on 389".to_string(),
-            );
-            report.checks.push(check);
-        }
-    } else if connected.is_none() {
+                endpoint.transport,
+                endpoint.port,
+                &label,
+                allow_plain,
+                &target_addresses,
+                &hostname_for_tls,
+                &domain_for_bind,
+                cred,
+                tls,
+                cli.nameserver.as_deref(),
+                timeout,
+            )
+        };
+        ldap_checks.push((endpoint, check));
+    }
+    if !session_attempted {
         report.checks.push(Check::new(
             "ldap",
             "LDAP session",
             Status::Skip,
             "skipped: no LDAP port is reachable",
         ));
+    }
+    for (endpoint, mut check) in ldap_checks {
+        let plaintext = check.status == Status::Ok
+            && connected
+                .as_ref()
+                .is_some_and(|e| e.transport == Transport::Plain);
+        match (endpoint.transport, plaintext) {
+            (Transport::StartTls, true) => {
+                check.status = Status::Warn;
+                check.summary = format!("{}; plaintext, as --use-ldap allows", check.summary);
+                check.hint = Some(
+                    "prefer LDAPS (636), or allow the StartTLS extended operation on 389"
+                        .to_string(),
+                );
+            }
+            (Transport::Plain, _) if check.status == Status::Ok => {
+                check.status = Status::Warn;
+                check.detail.push(
+                    "no encrypted LDAP port is reachable: this connection is plaintext".to_string(),
+                );
+                check.hint = Some(
+                    "open TCP 636 (LDAPS) or allow the StartTLS extended operation on 389"
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+        report.checks.push(check);
     }
     if let Some(engine) = connected {
         let root_dse = engine.root_dse.clone();

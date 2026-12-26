@@ -1,15 +1,18 @@
-//! Subcommands other than the assessment run: profiles, sessions, doctor,
-//! `analyze`, `export` and `report`.
+//! Subcommands other than the assessment run: profiles, sessions,
+//! `bloodhound`, doctor, `analyze`, `export` and `report`.
 //!
 //! Every command that reads a session goes through [`session::load`], which
 //! verifies the archive before anything is parsed from it. `export` and
 //! `report` never leave files behind outside a ZIP unless they print to
-//! stdout.
+//! stdout; `bloodhound --from-session` writes the ingest ZIP and nothing
+//! else.
 
 use crate::analysis::Analysis;
 use crate::archive::{self, Workspace};
+use crate::bloodhound;
 use crate::cli::{
-    AnalyzeArgs, Cli, ExportArgs, OutputFormat, ProfileAction, ReportArgs, SessionAction,
+    AnalyzeArgs, BloodhoundArgs, Cli, CollectionPlan, ExportArgs, OutputFormat, ProfileAction,
+    ReportArgs, SessionAction,
 };
 use crate::config::ProfileManager;
 use crate::error::{InadError, Result};
@@ -154,7 +157,10 @@ fn show_session(session_id: &str, json: bool) -> Result<()> {
                 println!("            (the archive file no longer exists)");
             }
         }
-        None => println!("archive   : (none)"),
+        None => match crate::session::ingest_zip(record.notes.as_deref()) {
+            Some(zip) => println!("archive   : none; the run wrote the ingest ZIP {zip}"),
+            None => println!("archive   : (none)"),
+        },
     }
     if let Some(notes) = record.notes {
         println!("notes     : {notes}");
@@ -246,6 +252,162 @@ fn export_session(target: &str, to: Option<&Path>) -> Result<()> {
     let count = archive::extract(&path, &dir)?;
     println!("extracted {count} files to {}", dir.display());
     Ok(())
+}
+
+// ━━ bloodhound ━━
+
+/// `inad bloodhound`: the BloodHound CE ingest ZIP, and nothing else.
+pub fn bloodhound(
+    args: &BloodhoundArgs,
+    cli: &Cli,
+    log: &crate::logging::LogCapture,
+) -> Result<u8> {
+    if let Some(target) = &args.from_session {
+        return ingest_from_session(target, cli);
+    }
+    // The subcommand writes the ingest ZIP only. Flags that ask for what the
+    // session archive holds are refused with their names, never ignored.
+    if cli.session.is_some() {
+        return Err(InadError::InvalidInput(
+            "`inad bloodhound --session` does not apply: `inad bloodhound --from-session <zip|id>` \
+             rebuilds the ingest ZIP from a saved session without contacting the domain \
+             controller. For a new session archive run `inad --session <id> --full-session`"
+                .to_string(),
+        ));
+    }
+    let mut plan = CollectionPlan::for_run(cli);
+    // `--adcs` collects the authorities and templates the ingest files need;
+    // the AD CS assessment itself lives in the session archive.
+    plan.assess_adcs = false;
+    let refused = cli.session_only_requests(&plan);
+    if !refused.is_empty() {
+        return Err(InadError::InvalidInput(format!(
+            "`inad bloodhound` writes only the ingest-ready ZIP, so {} here would produce \
+             nothing: their results live in the session archive. Drop them, or run `inad {} \
+             --full-session` for the full session",
+            refused.join(", "),
+            refused.join(" ")
+        )));
+    }
+    crate::run_assessment(cli, log, crate::RunMode::Bloodhound)
+}
+
+/// `inad bloodhound --from-session <zip|id>`: package the BloodHound files a
+/// session holds as a new ingest ZIP. Nothing is collected: no domain
+/// controller is contacted.
+fn ingest_from_session(target: &str, cli: &Cli) -> Result<u8> {
+    let source = crate::session::resolve(target)?;
+    let is_ingest_zip = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("inAD-BloodHound-"));
+    if is_ingest_zip {
+        return Err(InadError::InvalidInput(format!(
+            "{} already is an ingest ZIP: upload it in BloodHound CE as it is. To rebuild one, \
+             give a session archive (INAD-Session-…zip) or the id of a session that wrote one",
+            source.display()
+        )));
+    }
+    let loaded = load_intact(&source)?;
+    // The files as they were validated when the session was collected. A
+    // session that predates them has its data rebuilt instead.
+    let export = match stored_export(&source, &loaded)? {
+        Some(export) => export,
+        None => {
+            let kinds = crate::bloodhound_kinds(&|module| {
+                loaded
+                    .collection
+                    .modules
+                    .iter()
+                    .any(|m| m.module == module && m.status == "succeeded")
+            });
+            if kinds.is_empty() {
+                return Err(InadError::Export(format!(
+                    "{} holds no BloodHound data: none of its modules collected what the \
+                     BloodHound files need. `inad export --bloodhound` prints what it has",
+                    source.display()
+                )));
+            }
+            bloodhound::build(&loaded.snapshot, &kinds).map_err(|problems| {
+                InadError::Export(format!(
+                    "the BloodHound files could not be rebuilt from {}: {problems}",
+                    source.display()
+                ))
+            })?
+        }
+    };
+    let output_dir = crate::output_directory(cli)?;
+    if !output_dir.is_dir() {
+        return Err(InadError::InvalidInput(format!(
+            "--output {} is not a directory",
+            output_dir.display()
+        )));
+    }
+    let name = cli.zip_name.clone().unwrap_or_else(|| {
+        bloodhound::ingest_name(&loaded.session.domain, &loaded.session.session_id)
+    });
+    let sink = bloodhound::ZipSink::new(output_dir.join(name));
+    let delivered = bloodhound::ingest(&export, &sink)?;
+    if !cli.quiet {
+        println!(
+            "session      : {} ({})",
+            loaded.session.session_id, loaded.session.domain
+        );
+        println!("collected    : {}", loaded.session.started_at);
+        println!("source       : {}", source.display());
+        println!("BloodHound CE: {}", delivered.location);
+        println!(
+            "             {} files, {} bytes",
+            delivered.files, delivered.bytes
+        );
+        println!("sha256:       {}", delivered.sha256);
+        for file in &export.files {
+            println!("  {} ({} objects)", file.name, file.objects);
+        }
+        println!("next: in BloodHound CE open Administration > File Ingest and upload the ZIP");
+    }
+    Ok(EXIT_OK)
+}
+
+/// The BloodHound files a session archive holds, as they were stored.
+fn stored_export(
+    source: &Path,
+    loaded: &LoadedSession,
+) -> Result<Option<bloodhound::BloodhoundExport>> {
+    if loaded.bloodhound_files.is_empty() {
+        return Ok(None);
+    }
+    let mut files = Vec::new();
+    for entry in &loaded.bloodhound_files {
+        let bytes = archive::read_entry(source, entry)?;
+        let name = entry.rsplit('/').next().unwrap_or(entry);
+        let kind = bloodhound::Kind::from_file_name(name).ok_or_else(|| {
+            InadError::Export(format!(
+                "'{name}' inside {} is not a BloodHound file",
+                source.display()
+            ))
+        })?;
+        let objects = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("meta")
+                    .and_then(|meta| meta.get("count"))
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .map(|count| count as usize)
+            .unwrap_or(0);
+        files.push(bloodhound::ExportedFile {
+            name: name.to_string(),
+            kind: kind.file_type(),
+            objects,
+            bytes,
+        });
+    }
+    Ok(Some(bloodhound::BloodhoundExport {
+        files,
+        warnings: Vec::new(),
+    }))
 }
 
 // ━━ doctor ━━

@@ -1,4 +1,4 @@
-# Known limitations of inAD 0.1.0
+# Known limitations of inAD 0.1.1
 
 What the tool does not collect, cannot decide, or does only in part. Every
 report carries the limitations that apply to its own session.
@@ -22,7 +22,8 @@ report carries the limitations that apply to its own session.
 | AD CS (`--adcs`) | ESC1, 2, 3, 4, 5, 9, 13, 15 from LDAP data | ESC6, ESC8, ESC16 (CA registry), ESC10, ESC11 (KDC and mapping settings); ESC5 only for the enrollment-service objects |
 | Kerberos analysis | Delegation (unconstrained, constrained, protocol transition, resource-based), AS-REP and Kerberoastable accounts, encryption types, gMSA password readers | Anything that needs a KDC exchange |
 | GPO (`--gpo`) | GPO objects, links, enforced flag, block-inheritance, write access | The content of GPO files (SYSVOL): no `GPOChanges` |
-| BloodHound export | Nine object types (see `docs/bloodhound-compatibility.md`) | Sessions, local groups, registry data, CA registry data, web enrollment |
+| BloodHound CE ingest | Nine object types (see `docs/bloodhound-compatibility.md`) | Sessions, local groups, registry data, CA registry data, web enrollment; no live upload to the CE API (the ZIP goes through File Ingest) |
+| Transport detection (`src/ldap/mod.rs`) | LDAPS 636, global catalog over TLS 3269, StartTLS 389, plaintext global catalog 3268, in that order | A controller that serves LDAP on another port only: `--port` names it. The hostname is never learned from an unencrypted answer to check a certificate against |
 | Trusts | Direction, type, attributes, SID filtering, TGT delegation flag, target SID | Whether a trust is actually usable (no authentication across it) |
 
 ## Not collected at all
@@ -78,6 +79,16 @@ report carries the limitations that apply to its own session.
 
 - **Plain LDAP.** Without `--use-ldap` a password is only sent over StartTLS
   or LDAPS. A session that used plaintext says so in its report.
+- **Transport detection.** Without `--use-ldaps`, `--use-ldap` or `--port`
+  the transport is detected from the four well-known ports. A server that
+  answered the bind ends the detection, so a wrong password is sent once.
+  The certificate is checked against the name given with `--dc`; with
+  `--dc-ip` alone that is the address, and a certificate issued for the
+  host name does not match.
+- **The ingest ZIP holds what succeeded.** A module that failed leaves its
+  file out of the ZIP; the run lists the failure with its hint and exits
+  with code 2. The findings, attack paths and assessments of a run are only
+  in the session archive (`--full-session`).
 - **`--tls-no-verify`** disables certificate verification. The report records
   that it was disabled.
 - **`--all` includes discovery and the DNS assessment.** Where the host

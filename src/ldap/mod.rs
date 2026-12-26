@@ -24,7 +24,7 @@ use crate::credential::Credential;
 use ldap3::adapters::PagedResults;
 use ldap3::{LdapConn, LdapConnSettings, LdapResult, Scope, StdStream};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -42,7 +42,7 @@ const MAX_ENTRIES: usize = 10_000_000;
 // ━━ Errors ━━
 
 /// A failure in one of the connection or query stages.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum LdapError {
     #[error("DNS resolution failed for '{host}': {reason}")]
     Dns { host: String, reason: String },
@@ -102,6 +102,11 @@ impl LdapError {
                 "check the name with `nslookup {host}`; add it to /etc/hosts, point --nameserver at a \
                  DNS server that knows the domain, or pass the address with --dc-ip"
             ),
+            LdapError::Tcp { reasons, .. } if reasons.contains(NO_SESSION) => {
+                "check the address, and that a VPN or firewall lets LDAP through (`nc -zv <dc> \
+                 636`); `inad doctor --dc <host>` shows every port; --port forces one"
+                    .to_string()
+            }
             LdapError::Tcp { .. } => "verify the port is reachable (a VPN or firewall may filter LDAP: \
                  try `nc -zv <dc> <port>`); --port selects another port, 3268 is the Global Catalog"
                 .to_string(),
@@ -119,9 +124,7 @@ impl LdapError {
                 "check that the DC hostname matches the certificate, pass the issuing CA with \
                  --tls-ca, or (insecure, not recommended) use --tls-no-verify. {HINT_DC_HOSTNAME}"
             ),
-            LdapError::Bind { .. } => "check the username format (user@DOMAIN works for simple bind), \
-                 the password, and whether the account is locked, disabled or expired"
-                .to_string(),
+            LdapError::Bind { reason, .. } => bind_hint(reason),
             LdapError::Operation { code, .. } if *code == 50 => {
                 "the account can read the directory but not this data; a standard domain user \
                  normally can"
@@ -139,6 +142,35 @@ impl LdapError {
 
 const HINT_DC_HOSTNAME: &str =
     "When using --dc-ip, also pass --dc <hostname> so the certificate name can be verified.";
+
+/// Start of the reason of the error [`connect_auto`] builds when no candidate
+/// yielded a session.
+const NO_SESSION: &str = "no LDAP port accepted a connection";
+
+/// Advice for a refused bind, from what the server said. A policy on the
+/// domain controller (LDAP signing, channel binding) is named as such.
+fn bind_hint(reason: &str) -> String {
+    let said = reason.to_ascii_lowercase();
+    if said.contains("stronger authentication")
+        || said.contains("integrity checking")
+        || said.contains("signing")
+    {
+        "the domain controller requires LDAP signing or a stronger authentication method, \
+         which a plaintext simple bind cannot provide: drop --use-ldap so that LDAPS (636) \
+         or StartTLS (389) is used"
+    } else if said.contains("8009030c") || said.contains("channel binding") {
+        "check the password first. If it is right, the domain controller has refused the \
+         simple bind itself (LDAP channel binding or another hardened logon policy): \
+         `inad doctor` names the policy; a Kerberos bind is planned for v0.2.0"
+    } else if said.contains("encrypted connection") {
+        "the domain controller refuses to bind on a plaintext session: drop --use-ldap so \
+         that LDAPS or StartTLS is used"
+    } else {
+        "check the username format (user@DOMAIN works for simple bind), the password, and \
+         whether the account is locked, disabled or expired"
+    }
+    .to_string()
+}
 
 // ━━ Target ━━
 
@@ -432,6 +464,330 @@ pub struct ConnectTrace {
     pub bind: Option<Result<String, String>>,
     pub rootdse: Option<Result<String, String>>,
     pub starttls_fell_back_to_plain: bool,
+}
+
+// ━━ Transport detection ━━
+
+/// One transport on one port: a candidate for the LDAP session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Endpoint {
+    pub transport: Transport,
+    pub port: u16,
+}
+
+impl Endpoint {
+    /// How it is named to the operator: `LDAPS (636)`.
+    pub fn label(self) -> String {
+        match (self.transport, self.port) {
+            (Transport::Ldaps, 636) => "LDAPS (636)".to_string(),
+            (Transport::Ldaps, 3269) => "global catalog over TLS (3269)".to_string(),
+            (Transport::StartTls, 389) => "LDAP with StartTLS (389)".to_string(),
+            (Transport::Plain, 3268) => "plaintext global catalog (3268)".to_string(),
+            // Anything else, such as the port an SRV record published.
+            (transport, port) => format!("{} ({port})", transport.as_str()),
+        }
+    }
+}
+
+/// The candidates of a collection that forced no transport, in the order
+/// they are tried: the encrypted ones first, the plaintext global catalog
+/// last. `inad doctor` walks the same list.
+pub const AUTO_ENDPOINTS: [Endpoint; 4] = [
+    Endpoint {
+        transport: Transport::Ldaps,
+        port: 636,
+    },
+    Endpoint {
+        transport: Transport::Ldaps,
+        port: 3269,
+    },
+    Endpoint {
+        transport: Transport::StartTls,
+        port: 389,
+    },
+    Endpoint {
+        transport: Transport::Plain,
+        port: 3268,
+    },
+];
+
+/// [`AUTO_ENDPOINTS`] with the port an SRV record published for the plain
+/// LDAP service, when a controller came from DNS.
+pub fn auto_candidates(starttls_port: Option<u16>) -> Vec<Endpoint> {
+    AUTO_ENDPOINTS
+        .iter()
+        .map(|endpoint| Endpoint {
+            port: if endpoint.transport == Transport::StartTls {
+                starttls_port.unwrap_or(endpoint.port)
+            } else {
+                endpoint.port
+            },
+            ..*endpoint
+        })
+        .collect()
+}
+
+/// A candidate that did not yield a session, and why.
+#[derive(Debug, Clone)]
+pub struct Attempt {
+    pub endpoint: Endpoint,
+    pub error: LdapError,
+}
+
+impl Attempt {
+    /// `LDAPS (636): 10.0.0.5:636: timed out after 10s`: what the error
+    /// says, without the part the label already names.
+    fn describe(&self) -> String {
+        match &self.error {
+            LdapError::Tcp { reasons, .. } => reasons.clone(),
+            LdapError::Tls { reason, .. } => reason.clone(),
+            other => other.to_string(),
+        }
+    }
+}
+
+/// What the detection did: kept for the session notes and, when nothing
+/// bound, for the error.
+#[derive(Debug, Clone, Default)]
+pub struct AutoTrace {
+    /// Every candidate that did not yield a session, in the order tried.
+    pub attempts: Vec<Attempt>,
+    /// The plaintext global catalog was left out: a password would have been
+    /// sent unencrypted.
+    pub plain_skipped: bool,
+    /// The endpoint that bound.
+    pub chosen: Option<Endpoint>,
+    /// The candidate that got furthest, when none bound.
+    pub reached: Option<Endpoint>,
+    /// The connection trace of the chosen or furthest candidate.
+    pub trace: ConnectTrace,
+}
+
+/// The candidates and what each said, on one line; `skip` leaves one out.
+fn describe(attempts: &[Attempt], skip: Option<usize>, plain_skipped: bool) -> String {
+    let mut lines: Vec<String> = attempts
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != skip)
+        .map(|(_, attempt)| format!("{}: {}", attempt.endpoint.label(), attempt.describe()))
+        .collect();
+    if plain_skipped {
+        lines.push(
+            "the plaintext global catalog (3268) was not tried: a password is never sent \
+             unencrypted (--use-ldap allows it)"
+                .to_string(),
+        );
+    }
+    lines.join("; ")
+}
+
+impl AutoTrace {
+    /// Every candidate and what it said.
+    pub fn describe(&self) -> String {
+        describe(&self.attempts, None, self.plain_skipped)
+    }
+}
+
+/// How far a failure got: the name, the socket, the TLS handshake, then the
+/// LDAP exchange itself.
+fn stage_rank(stage: &str) -> u8 {
+    match stage {
+        "dns-resolution" => 0,
+        "tcp-connect" => 1,
+        "tls" => 2,
+        _ => 3,
+    }
+}
+
+/// Open a TCP connection to every port at once and report, for each, the
+/// peer that answered or why none did. A filtered port costs one timeout in
+/// total, not one per port. Doctor's connectivity checks and the transport
+/// detection both go through here.
+pub fn probe_ports(
+    addresses: &[IpAddr],
+    ports: &[u16],
+    timeout: Duration,
+) -> Vec<(u16, Result<SocketAddr, LdapError>)> {
+    let handles: Vec<_> = ports
+        .iter()
+        .map(|&port| {
+            let addresses = addresses.to_vec();
+            (
+                port,
+                std::thread::spawn(move || {
+                    let stream = connect_tcp(&addresses, port, timeout, 0)?;
+                    stream.peer_addr().map_err(|e| LdapError::Tcp {
+                        attempts: 1,
+                        reasons: format!("connected, but the peer address is unknown: {e}"),
+                    })
+                }),
+            )
+        })
+        .collect();
+    handles
+        .into_iter()
+        .map(|(port, handle)| {
+            let result = handle.join().unwrap_or_else(|_| {
+                Err(LdapError::Tcp {
+                    attempts: 1,
+                    reasons: "the probe thread panicked".to_string(),
+                })
+            });
+            (port, result)
+        })
+        .collect()
+}
+
+/// Detect the transport: try `candidates` in order and use the first one
+/// that binds.
+///
+/// - The ports are probed all at once ([`probe_ports`]); a closed port is
+///   never connected for real.
+/// - A server that answered the bind has seen the password. That ends the
+///   detection: no other port is tried, so a wrong password is sent once.
+/// - The plaintext global catalog is left out whenever a password would be
+///   sent. `--use-ldaps`, `--use-ldap` and `--port` force a transport and
+///   skip the detection altogether.
+///
+/// `base` carries the host, the addresses when they are known, the TLS
+/// policy and the timeouts; its transport and port are ignored.
+pub fn connect_auto(
+    base: &LdapTarget,
+    domain: &str,
+    cred: &Credential,
+    nameserver: Option<&str>,
+    candidates: &[Endpoint],
+) -> (Result<LdapEngine, LdapError>, AutoTrace) {
+    let mut trace = AutoTrace::default();
+    let mut base = base.clone();
+    if let Err(error) = base.resolve(nameserver) {
+        return (Err(error), trace);
+    }
+    let send_secret = cred.password.is_set();
+    let candidates: Vec<Endpoint> = candidates
+        .iter()
+        .copied()
+        .filter(|endpoint| {
+            if endpoint.transport == Transport::Plain && send_secret {
+                trace.plain_skipped = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    let ports: Vec<u16> = candidates
+        .iter()
+        .map(|endpoint| endpoint.port)
+        .collect::<BTreeSet<u16>>()
+        .into_iter()
+        .collect();
+    let probed: HashMap<u16, Result<SocketAddr, LdapError>> =
+        probe_ports(&base.addresses, &ports, base.connect_timeout)
+            .into_iter()
+            .collect();
+    let mut furthest = 0u8;
+    for endpoint in candidates {
+        if let Some(Err(error)) = probed.get(&endpoint.port) {
+            tracing::debug!(endpoint = %endpoint.label(), error = %error, "LDAP port did not answer");
+            if stage_rank(error.stage()) > furthest {
+                furthest = stage_rank(error.stage());
+                trace.reached = Some(endpoint);
+            }
+            trace.attempts.push(Attempt {
+                endpoint,
+                error: error.clone(),
+            });
+            continue;
+        }
+        let mut target = base.clone();
+        target.transport = endpoint.transport;
+        target.port = endpoint.port;
+        let plan = ConnectPlan {
+            target,
+            allow_plain: false,
+        };
+        let (result, connect_trace) = LdapEngine::connect_traced(&plan, domain, cred, nameserver);
+        match result {
+            Ok(engine) => {
+                tracing::info!(endpoint = %endpoint.label(), "LDAP transport detected");
+                trace.chosen = Some(endpoint);
+                trace.reached = Some(endpoint);
+                trace.trace = connect_trace;
+                return (Ok(engine), trace);
+            }
+            Err(error) => {
+                let rank = stage_rank(error.stage());
+                tracing::debug!(endpoint = %endpoint.label(), stage = error.stage(), error = %error, "LDAP candidate failed");
+                trace.attempts.push(Attempt {
+                    endpoint,
+                    error: error.clone(),
+                });
+                // The first among those that get equally far is the one reported.
+                if rank > furthest {
+                    furthest = rank;
+                    trace.reached = Some(endpoint);
+                    trace.trace = connect_trace;
+                }
+                if rank > stage_rank("tls") {
+                    // The bind was attempted, or the server answered the
+                    // session in some other way: nothing else is tried.
+                    return (Err(error), trace);
+                }
+            }
+        }
+    }
+    (Err(no_session(&base, &trace)), trace)
+}
+
+/// The error for a detection that found no session: what the candidate that
+/// got furthest said, and what the others said.
+fn no_session(base: &LdapTarget, trace: &AutoTrace) -> LdapError {
+    // The first among those that got equally far.
+    let furthest =
+        trace
+            .attempts
+            .iter()
+            .enumerate()
+            .fold(None::<(usize, u8)>, |best, (index, attempt)| {
+                let rank = stage_rank(attempt.error.stage());
+                match best {
+                    Some((_, so_far)) if so_far >= rank => best,
+                    _ => Some((index, rank)),
+                }
+            });
+    let others = |skip: usize| -> Option<String> {
+        let said = describe(&trace.attempts, Some(skip), trace.plain_skipped);
+        (!said.is_empty()).then_some(said)
+    };
+    match furthest {
+        // A TLS policy problem (the certificate, the CA) is the same on
+        // every port: report it once, with the others for completeness.
+        Some((index, rank)) if rank == stage_rank("tls") => match &trace.attempts[index].error {
+            LdapError::TlsSetup(_) => trace.attempts[index].error.clone(),
+            LdapError::Tls {
+                transport,
+                host,
+                reason,
+            } => LdapError::Tls {
+                transport,
+                host: host.clone(),
+                reason: match others(index) {
+                    Some(others) => format!("{reason}. Also tried: {others}"),
+                    None => reason.clone(),
+                },
+            },
+            _ => unreachable!("ranked as a TLS failure"),
+        },
+        _ => LdapError::Tcp {
+            attempts: trace.attempts.len() as u32,
+            reasons: format!(
+                "{}: {NO_SESSION}. Tried in order: {}",
+                base.host,
+                trace.describe()
+            ),
+        },
+    }
 }
 
 /// An established LDAP session.
@@ -1591,6 +1947,63 @@ mod tests {
             Some("52e")
         );
         assert_eq!(diagnostic_data_code("no code here"), None);
+    }
+
+    #[test]
+    fn auto_candidates_are_the_encrypted_ports_first() {
+        assert_eq!(auto_candidates(None), AUTO_ENDPOINTS.to_vec());
+        let labels: Vec<String> = AUTO_ENDPOINTS.iter().map(|e| e.label()).collect();
+        assert_eq!(
+            labels,
+            [
+                "LDAPS (636)",
+                "global catalog over TLS (3269)",
+                "LDAP with StartTLS (389)",
+                "plaintext global catalog (3268)",
+            ]
+        );
+        // A controller found through an SRV record on another port: the
+        // StartTLS candidate follows it, the rest keep their well-known ports.
+        let with_srv = auto_candidates(Some(10389));
+        assert_eq!(
+            with_srv[2],
+            Endpoint {
+                transport: Transport::StartTls,
+                port: 10389
+            }
+        );
+        assert_eq!(with_srv[2].label(), "LDAP with StartTLS (10389)");
+        assert_eq!(with_srv[3], AUTO_ENDPOINTS[3]);
+    }
+
+    #[test]
+    fn bind_hints_name_the_policy() {
+        let hint = |reason: &str| {
+            LdapError::Bind {
+                bind_dn: "u@x".into(),
+                reason: reason.into(),
+            }
+            .hint()
+        };
+        assert!(
+            hint("the server requires a stronger authentication method (LDAP result 8)")
+                .contains("drop --use-ldap")
+        );
+        assert!(hint("x [data 8009030c, v2580] (LDAP result 49)").contains("channel binding"));
+        assert!(
+            hint("the server requires an encrypted connection (LDAP result 13)")
+                .contains("drop --use-ldap")
+        );
+        // The wording a domain controller uses for "signing required" (result 53).
+        assert!(hint(
+            "result code 53 [00002028: LdapErr: The server requires binds to turn on \
+                      integrity checking if SSL\\TLS aren't already on] (LDAP result 53)"
+        )
+        .contains("drop --use-ldap"));
+        assert!(
+            hint("invalid credentials (wrong user name or password) (LDAP result 49)")
+                .contains("user@DOMAIN")
+        );
     }
 
     #[test]

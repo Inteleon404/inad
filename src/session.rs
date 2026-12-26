@@ -106,11 +106,26 @@ pub fn resolve(target: &str) -> Result<PathBuf> {
             "session '{}' was recorded at '{}' but that archive no longer exists",
             target, archive
         ))),
-        None => Err(InadError::InvalidInput(format!(
-            "session '{}' has no archive (it was recorded by an earlier version)",
-            target
-        ))),
+        None => Err(InadError::InvalidInput(
+            match ingest_zip(record.notes.as_deref()) {
+                // A collection writes the ingest ZIP by default; only
+                // --full-session adds the session archive.
+                Some(zip) => format!(
+                    "session '{target}' wrote only the ingest ZIP ({zip}), not a session archive, \
+                 so there is nothing to re-open. To get a session archive, collect again with \
+                 --full-session"
+                ),
+                None => format!("session '{target}' has no archive: the run did not write one"),
+            },
+        )),
     }
+}
+
+/// The ingest ZIP a session record names, when it wrote one.
+pub(crate) fn ingest_zip(notes: Option<&str>) -> Option<&str> {
+    notes?
+        .split("; ")
+        .find_map(|note| note.strip_prefix("ingest zip: "))
 }
 
 fn read<T: serde::de::DeserializeOwned>(path: &Path, name: &str) -> Result<Option<T>> {

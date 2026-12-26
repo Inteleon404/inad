@@ -167,23 +167,47 @@ pub struct DryRunPreview {
     /// Number of excluded targets (surfaced via `Scope::exclude_len()`).
     pub exclude_count: usize,
     pub modules: Vec<String>,
-    pub threads: usize,
+    /// How the LDAP session is protected: the transport that was forced, or
+    /// the candidates of the detection.
+    pub transport: String,
     pub timeout: u64,
     pub output_format: String,
     pub output_dir: String,
+    /// What the run writes: the ingest ZIP, or the session archive.
+    pub output: String,
     pub warnings: Vec<String>,
 }
 
 impl DryRunPreview {
-    /// Build a preview from resolved config, plan, and scope.
+    /// Build a preview from resolved config, plan, scope and the package
+    /// the run writes.
     pub fn build(
         config: &crate::config::Config,
         plan: &CollectionPlan,
         scope: &Scope,
         output_dir: &std::path::Path,
         format: &str,
+        output: &str,
     ) -> Self {
         let mut warnings = Vec::new();
+        // The transport, as `collect_ldap` decides it.
+        let transport = if let Some(port) = config.port {
+            format!("port {port} (forced with --port)")
+        } else if config.use_ldaps {
+            "LDAPS, port 636 (forced with --use-ldaps)".to_string()
+        } else if config.use_ldap {
+            "plaintext LDAP, port 389 (forced with --use-ldap; the password travels              unencrypted)"
+                .to_string()
+        } else {
+            let candidates: Vec<String> = crate::ldap::AUTO_ENDPOINTS
+                .iter()
+                .map(|endpoint| endpoint.label())
+                .collect();
+            format!(
+                "detected, in this order: {}; plaintext is used only when no password is sent",
+                candidates.join(", ")
+            )
+        };
 
         if config.domain.is_none() {
             warnings.push("no --domain specified; several modules require a domain".to_string());
@@ -227,10 +251,11 @@ impl DryRunPreview {
                 .into_iter()
                 .map(String::from)
                 .collect(),
-            threads: config.threads,
+            transport,
             timeout: config.timeout,
             output_format: format.to_string(),
             output_dir: output_dir.display().to_string(),
+            output: output.to_string(),
             warnings,
         }
     }
@@ -274,9 +299,10 @@ impl DryRunPreview {
             exclude_str, self.exclude_count
         ));
         out.push_str(&format!("modules       : {}\n", modules_str));
-        out.push_str(&format!("threads       : {}\n", self.threads));
+        out.push_str(&format!("transport     : {}\n", self.transport));
         out.push_str(&format!("timeout       : {}s\n", self.timeout));
         out.push_str(&format!("output format : {}\n", self.output_format));
+        out.push_str(&format!("output        : {}\n", self.output));
         out.push_str(&format!("output dir    : {}\n", self.output_dir));
         if !self.warnings.is_empty() {
             out.push_str("\nwarnings:\n");
@@ -379,6 +405,7 @@ no_auto_scope = true
             &scope,
             std::path::Path::new("./results"),
             "json",
+            "BloodHound CE ingest ZIP",
         );
         let text = preview.render_text();
         assert!(text.contains("EXAMPLE.CORP"));
@@ -405,6 +432,7 @@ no_auto_scope = true
             &scope,
             std::path::Path::new("./results"),
             "json",
+            "BloodHound CE ingest ZIP",
         );
         assert_eq!(preview.allowlist_count, 2);
         assert_eq!(preview.exclude_count, 1);
@@ -424,10 +452,55 @@ no_auto_scope = true
             &scope,
             std::path::Path::new("./results"),
             "json",
+            "BloodHound CE ingest ZIP",
         );
         assert!(preview
             .warnings
             .iter()
             .any(|w| w.contains("no collection module")));
+    }
+
+    #[test]
+    fn dry_run_names_the_transport_and_the_package() {
+        let plan = CollectionPlan::bloodhound();
+        let scope = Scope::default();
+        let build = |cfg: &crate::config::Config| {
+            DryRunPreview::build(
+                cfg,
+                &plan,
+                &scope,
+                std::path::Path::new("./results"),
+                "json",
+                "ingest ZIP",
+            )
+        };
+        let preview = build(&crate::config::Config::default());
+        assert_eq!(
+            preview.transport,
+            "detected, in this order: LDAPS (636), global catalog over TLS (3269), LDAP with \
+             StartTLS (389), plaintext global catalog (3268); plaintext is used only when no \
+             password is sent"
+        );
+        assert_eq!(preview.output, "ingest ZIP");
+        let text = preview.render_text();
+        assert!(text.contains("transport     : detected, in this order: LDAPS (636)"));
+        assert!(text.contains("output        : ingest ZIP"));
+        // A sequential collection has no thread setting to advertise.
+        assert!(!text.contains("threads"));
+
+        let forced = build(&crate::config::Config {
+            use_ldap: true,
+            ..Default::default()
+        });
+        assert!(
+            forced.transport.contains("forced with --use-ldap"),
+            "{}",
+            forced.transport
+        );
+        let forced = build(&crate::config::Config {
+            port: Some(10389),
+            ..Default::default()
+        });
+        assert_eq!(forced.transport, "port 10389 (forced with --port)");
     }
 }

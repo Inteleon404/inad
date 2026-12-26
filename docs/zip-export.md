@@ -1,24 +1,63 @@
-# The session archive
+# The ingest ZIP and the session archive
 
-**One session = one ZIP file.** Every assessment, every re-opened session,
-every export and every regenerated report is one ZIP. inAD never leaves a
+**One run = one ZIP file.** Every assessment, every re-opened session, every
+export and every regenerated report is one ZIP. inAD never leaves a
 `results/` or `output/` directory behind, and the only command that unpacks an
 archive is `inad session export`, because the operator asked for it.
+
+Since 0.1.1 a collection writes the **ingest ZIP** by default: the BloodHound
+CE files and nothing else. The **session archive** — collected data, reports,
+log, manifest — is written with `--full-session` and by everything whose
+results live only there.
 
 ## Name and place
 
 | Produced by | Name | Written to |
 |---|---|---|
-| A collection (`inad … --users …`) | `INAD-Session-<DOMAIN>-<id>.zip` | `--output DIR`, else the current directory |
+| A plain collection (`inad --domain …`), `inad bloodhound …` | `inAD-BloodHound-<DOMAIN>-<id8>.zip` | `--output DIR`, else the current directory |
+| `inad bloodhound --from-session ID_OR_ZIP` | `inAD-BloodHound-<DOMAIN>-<id8>.zip` (id of that session) | `--output DIR`, else the current directory |
+| A collection with `--full-session` (or what implies it) | `INAD-Session-<DOMAIN>-<id>.zip` | `--output DIR`, else the current directory |
 | A re-opened session (`--session …`) | `INAD-Session-<DOMAIN>-<id>.zip` (new id) | `--output DIR`, else the current directory |
 | `inad export` (without `--stdout`) | `inAD-Export-<DOMAIN>-<id8>.zip` | `--to FILE`, else the current directory |
 | `inad report` (without `--stdout`) | `inAD-Report-<DOMAIN>-<id8>.zip` | `--to FILE`, else the current directory |
 
-`<DOMAIN>` is the domain in upper case with dots replaced by underscores.
-`--zip-name FILE` chooses another name: a plain file name ending in `.zip`,
-without any path, so it cannot leave the output directory.
+`<DOMAIN>` is the domain in upper case with dots replaced by underscores;
+`<id8>` the first eight characters of the session id. `--zip-name FILE`
+chooses another name: a plain file name ending in `.zip`, without any path,
+so it cannot leave the output directory.
 
-An existing archive is never overwritten.
+An existing file is never overwritten.
+
+## The ingest ZIP
+
+Nine files at the root of the ZIP and nothing else — no manifest, no
+metadata, no report — so BloodHound CE's File Ingest takes it as it is:
+
+```
+inAD-BloodHound-LAB_CORP-c8e71339.zip
+├── users.json  groups.json  computers.json  domains.json
+├── ous.json  containers.json  gpos.json
+└── enterprisecas.json  certtemplates.json
+```
+
+Only the files of modules that succeeded are in it. How it is built:
+
+1. The transform's output is validated against the CE model before anything
+   is written; a problem fails the `bloodhound` module and no ZIP.
+2. The file names must be plain `<type>.json` and unique.
+3. The ZIP is built in a temporary file next to the target
+   (`.NAME.partial-<uuid>`).
+4. It is re-opened and every entry is compared byte for byte with what was
+   written.
+5. Only then is the file moved to its final name, never over an existing
+   one. A failure at any step removes the temporary file.
+
+A run that failed before anything was collected writes no ZIP. An ingest run
+is recorded in the session database without an archive; `session list`
+shows `-`, and the commands that need an archive say that the run wrote
+only the ingest ZIP.
+
+The content of the files: `docs/bloodhound-compatibility.md`.
 
 ## Layout
 
@@ -37,7 +76,7 @@ INAD-Session-LAB_CORP-c8e71339-2ac5-4551-bb3c-7a95a351d88a.zip
 │   └── report.txt            only with --format txt
 ├── data/                     only what was collected or computed
 ├── exports/                  only with --export or --format csv
-└── bloodhound/               only with --bloodhound
+└── bloodhound/               the same nine files as the ingest ZIP
 ```
 
 ### Always present
@@ -52,8 +91,9 @@ INAD-Session-LAB_CORP-c8e71339-2ac5-4551-bb3c-7a95a351d88a.zip
 | `reports/report.json` | Everything: session, target, collection status, summary, findings with evidence, attack paths, inventories, limitations. |
 | `reports/report.md`, `reports/report.html` | The same report for reading. Long tables are cut at 50 rows; the JSON has the full lists. |
 
-A run that could not collect anything still produces these files, with
-`status: failed`, the failing module's stage and hint, and no findings.
+A run with `--full-session` that could not collect anything still produces
+these files, with `status: failed`, the failing module's stage and hint, and
+no findings.
 
 ### `data/` — what was collected
 
@@ -80,7 +120,10 @@ A run that could not collect anything still produces these files, with
 
 "The analyses below" are `--acl`, `--kerberos`, `--analyze`, `--attack-paths`
 and `--bloodhound`: each collects the domain, users, groups, computers and
-trusts it needs.
+trusts it needs. A plain collection (no module flag) writes every file of
+the first table up to `templates.json` except `discovery.json`, `smb.json`
+and `spn_index.json` — plus `acl_summary.json`, which the access-control
+analysis produces over whatever was collected.
 
 The collected objects use flat keys (the fields of the object and its base
 together). Principals are identified by SID, structural objects by object GUID.
@@ -97,6 +140,7 @@ One CSV per table, with `--export` or `--format csv`: `users`, `groups`,
 
 ### `bloodhound/`
 
+The same nine files the ingest ZIP holds, whenever their data was collected.
 See `docs/bloodhound-compatibility.md`.
 
 ## Integrity

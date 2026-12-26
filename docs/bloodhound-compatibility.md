@@ -1,24 +1,68 @@
 # BloodHound CE compatibility
 
-`--bloodhound` writes BloodHound CE JSON files into the session archive, under
-`bloodhound/`. They can be uploaded to BloodHound CE as they are (single JSON
-files or the whole ZIP: CE accepts `application/json` and `application/zip`).
+inAD's BloodHound output is a subsystem of its own, `src/bloodhound/`: the CE
+data model (`model.rs`), the transform of inAD's collected data into the CE
+files (`transform.rs`), packaging (`ingest.rs`) and delivery through the
+`BloodHoundSink` trait, whose one implementation is `ZipSink` (`sink.rs`). It
+reads a collected snapshot and never touches the network.
+
+**The ingest ZIP is the default output of a collection**:
+`inAD-BloodHound-<DOMAIN>-<id8>.zip`, holding the CE JSON files at its root
+and nothing else, ready for BloodHound CE's *File Ingest* (Administration →
+File Ingest). `inad bloodhound` writes it by name, and
+`inad bloodhound --from-session <zip|id>` rebuilds it from a saved session
+without contacting a domain controller. With `--full-session` the same files
+are in the session archive under `bloodhound/`.
+
+The transform was not changed in 0.1.1; the files are the ones 0.1.0
+produced, packaged on their own.
 
 ## Files
 
 | File | `meta.type` | One record per | Written when |
 |---|---|---|---|
-| `users.json` | `users` | User and managed service account | users were collected |
-| `groups.json` | `groups` | Group | groups were collected |
-| `computers.json` | `computers` | Computer, domain controllers included | computers were collected |
-| `domains.json` | `domains` | Domain | the domain object was read |
-| `ous.json` | `ous` | Organizational unit | `--ous` |
-| `containers.json` | `containers` | Container | `--containers` |
-| `gpos.json` | `gpos` | Group policy object | `--gpo` |
-| `enterprisecas.json` | `enterprisecas` | Certificate authority | `--adcs` |
-| `certtemplates.json` | `certtemplates` | Certificate template | `--adcs` |
+| `users.json` | `users` | User and managed service account | `users` |
+| `groups.json` | `groups` | Group | `groups` |
+| `computers.json` | `computers` | Computer, domain controllers included | `computers` |
+| `domains.json` | `domains` | Domain | `ldap` |
+| `ous.json` | `ous` | Organizational unit | `ous` |
+| `containers.json` | `containers` | Container | `containers` |
+| `gpos.json` | `gpos` | Group policy object | `gpo` |
+| `enterprisecas.json` | `enterprisecas` | Certificate authority | `adcs` |
+| `certtemplates.json` | `certtemplates` | Certificate template | `adcs` |
 
-Only files for which something was collected are written.
+The right column names the module whose success produces the file. A plain
+collection runs all of them, so it writes the nine files; a run of selected
+modules writes only theirs, and a module that failed leaves its file out —
+nothing is written for data that was not collected.
+
+## The ingest ZIP
+
+```
+inAD-BloodHound-LAB_CORP-c8e71339.zip
+├── users.json  groups.json  computers.json  domains.json
+├── ous.json  containers.json  gpos.json
+└── enterprisecas.json  certtemplates.json
+```
+
+- **Name.** `inAD-BloodHound-<DOMAIN>-<id8>.zip`; `<DOMAIN>` is the domain
+  in the spelling inAD uses (upper case, dots replaced by underscores),
+  `<id8>` the first eight characters of the session id. `--zip-name`
+  chooses another name.
+- **Place.** `--output DIR`, else the current directory.
+- **Only those files.** The sink refuses any other file name: a name that is
+  not a plain `<type>.json`, a duplicate, an empty package.
+- **Verified before it exists.** The ZIP is built in a temporary file next
+  to the target, re-opened, and every entry is compared byte for byte with
+  what was written; only then is it moved into place.
+- **Never over an existing file.** A second run under the same name fails
+  and names `--zip-name`.
+- **Session record.** The run is recorded in the session database with its
+  notes naming the ZIP; it has no session archive.
+
+`inad bloodhound --from-session` delivers the same files through the same
+sink: the `bloodhound/` entries of the session archive as they were
+validated when it was collected.
 
 Every file has this shape, the BloodHound JSON **format version 6**:
 
@@ -81,7 +125,7 @@ Rules that matter to CE:
 
 ## What is not exported
 
-These BloodHound CE types need data inAD 0.1.0 does not collect, so the files
+These BloodHound CE types need data inAD does not collect, so the files
 do not exist rather than exist empty: `sessions`, `localgroups`,
 `registry-values`, `aiacas`, `rootcas`, `ntauthstores`, `certservices` (CA
 registry data, web enrollment endpoints), `gpochanges` (SYSVOL files),
@@ -137,6 +181,21 @@ INAD_TEST_COPY_ARCHIVE_TO=/tmp/inad-bh cargo test --test integration every_modul
 unzip -j /tmp/inad-bh/*.zip 'bloodhound/*' -d /tmp/inad-bh
 # Upload the files in the CE UI (Administration → File Ingest) or through /api/v2/file-upload.
 ```
+
+**In 0.1.1** the transform is the same code, moved into `transform.rs`; the
+unit and integration tests assert the shape, the counts and the nine files
+at the root of the ingest ZIP. The ZIP itself was then ingested: a
+`inAD-BloodHound-LAB_CORP-<id>.zip` written by the release binary for a
+plain collection against the mock directory, uploaded as one file through
+the file-ingest API of a fresh instance of the same image (its list of
+accepted types names `application/zip`). The job ended `Complete` with the
+nine files above — same record counts — 0 failed, 0 errors, 0 warnings,
+and the graph read back through CE's API showed the same hierarchy,
+template issuance, CA hosting, trusts and LAPS readers as the table above.
+
+What that run does not show is a real domain: the data is the mock
+directory's. And the CE build's login and upload API had changed since the
+0.1.0 check — an older or newer CE release may differ in what it accepts.
 
 **Limits of the verification.** The data came from inAD's mock directory, a
 synthetic lab, not from a real domain. Compatibility was shown for one CE

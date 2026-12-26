@@ -157,12 +157,12 @@ pub struct CredentialRequest {
 /// inAD does not implement. It is refused, never ignored.
 fn refuse_kerberos_files(ccache: Option<&PathBuf>, keytab: Option<&PathBuf>) -> Result<()> {
     if ccache.is_some() || keytab.is_some() {
-        return Err(InadError::InvalidInput(
+        return Err(InadError::InvalidInput(format!(
             "Kerberos credential caches and key tabs (--ccache, --keytab, or the ccache / keytab keys \
-             of a credential file) are not implemented in inAD 0.1.0. Use a username with a \
-             password, or --no-pass for an anonymous bind."
-                .to_string(),
-        ));
+             of a credential file) are not implemented in inAD {}. Use a username with a \
+             password, or --no-pass for an anonymous bind.",
+            crate::INAD_VERSION
+        )));
     }
     Ok(())
 }

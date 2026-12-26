@@ -850,8 +850,15 @@ fn handle_search(mock: &Mock, request: &Ber, operation: &Ber, id: i64) -> Vec<u8
 /// Start the mock on a random local port; the server thread ends with the
 /// listener.
 pub fn start(mock: Arc<Mock>) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    start_on(mock, std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("bind a local port for the mock")
+}
+
+/// Start the mock on one address: the port the transport detection tries,
+/// for example. `Err` when the address is taken.
+pub fn start_on(mock: Arc<Mock>, addr: std::net::SocketAddr) -> std::io::Result<u16> {
+    let listener = TcpListener::bind(addr)?;
+    let port = listener.local_addr()?.port();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else {
@@ -860,5 +867,5 @@ pub fn start(mock: Arc<Mock>) -> u16 {
             serve(&mock, &mut stream);
         }
     });
-    port
+    Ok(port)
 }

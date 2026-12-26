@@ -1949,3 +1949,171 @@ fn analysis_of_the_collected_directory_finds_the_planted_exposures() {
     }
     assert_eq!(a.attack_paths.len(), 9);
 }
+
+// ━━ Transport detection ━━
+
+/// A target for the detection: host, address and timeouts, no transport of
+/// its own.
+fn auto_base() -> LdapTarget {
+    let mut target = LdapTarget::new("127.0.0.1", Transport::Ldaps, None);
+    target.addresses = vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
+    target.connect_timeout = Duration::from_secs(2);
+    target.op_timeout = Duration::from_secs(2);
+    target.page_size = 100;
+    target
+}
+
+/// A port nothing listens on.
+fn closed_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+/// A credential that sends nothing.
+fn anonymous() -> Credential {
+    Credential {
+        no_pass: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn auto_uses_the_first_candidate_that_binds() {
+    let mock = Mock::new();
+    let candidates = [
+        Endpoint {
+            transport: Transport::Ldaps,
+            port: closed_port(),
+        },
+        Endpoint {
+            transport: Transport::Plain,
+            port: start(mock.clone()),
+        },
+    ];
+    let (result, trace) = connect_auto(&auto_base(), "lab.corp", &anonymous(), None, &candidates);
+    let engine = result.expect("the mock answers the second candidate");
+    assert_eq!(engine.base_dn, "DC=lab,DC=corp");
+    assert_eq!(engine.transport, Transport::Plain);
+    assert_eq!(trace.chosen, Some(candidates[1]));
+    assert_eq!(trace.reached, trace.chosen);
+    // The closed port was not connected for real, only named.
+    assert_eq!(trace.attempts.len(), 1);
+    assert_eq!(trace.attempts[0].endpoint, candidates[0]);
+    assert_eq!(trace.attempts[0].error.stage(), "tcp-connect");
+    assert!(!trace.plain_skipped);
+}
+
+#[test]
+fn auto_keeps_the_password_off_plaintext_and_reports_what_it_tried() {
+    let mock = Mock::new();
+    let candidates = [
+        Endpoint {
+            transport: Transport::Ldaps,
+            port: closed_port(),
+        },
+        // The mock offers no StartTLS.
+        Endpoint {
+            transport: Transport::StartTls,
+            port: start(mock.clone()),
+        },
+        Endpoint {
+            transport: Transport::Plain,
+            port: start(mock.clone()),
+        },
+    ];
+    let (result, trace) = connect_auto(&auto_base(), "lab.corp", &credential(), None, &candidates);
+    let error = result.expect_err("nothing is left that may carry the password");
+    assert!(
+        matches!(
+            error,
+            LdapError::Tls {
+                transport: "StartTLS",
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert_eq!(error.stage(), "tls");
+    // The error names the furthest failure and what the others said.
+    assert!(error.to_string().contains("StartTLS"), "{error}");
+    assert!(error.to_string().contains("Also tried"), "{error}");
+    assert!(error.to_string().contains("was not tried"), "{error}");
+    assert!(error.hint().contains("--use-ldaps"), "{}", error.hint());
+    assert!(trace.plain_skipped);
+    assert!(trace.chosen.is_none());
+    assert_eq!(trace.reached, Some(candidates[1]));
+    assert_eq!(trace.attempts.len(), 2);
+    assert!(
+        trace.describe().starts_with("LDAPS ("),
+        "{}",
+        trace.describe()
+    );
+    // No bind reached either server: StartTLS failed before it, and the
+    // plaintext server was never connected for a session.
+    assert!(mock.seen().bind_name.is_none());
+    assert!(mock.seen().searches.is_empty());
+}
+
+#[test]
+fn a_server_that_answered_ends_the_detection() {
+    // The first server opens the session and then never answers. A rootDSE
+    // timeout and a refused bind rank the same: both mean the server has
+    // taken the credentials, so no second port is tried.
+    let stalled = Mock::with(|mock| mock.stall_first_search = true);
+    let other = Mock::new();
+    let candidates = [
+        Endpoint {
+            transport: Transport::Plain,
+            port: start(stalled),
+        },
+        Endpoint {
+            transport: Transport::Plain,
+            port: start(other.clone()),
+        },
+    ];
+    let (result, trace) = connect_auto(&auto_base(), "lab.corp", &anonymous(), None, &candidates);
+    let error = result.expect_err("the first candidate fails after the session opened");
+    assert_eq!(error.stage(), "timeout");
+    assert!(trace.chosen.is_none());
+    assert_eq!(trace.attempts.len(), 1, "the second port was not tried");
+    let seen = other.seen();
+    assert!(seen.bind_name.is_none() && seen.searches.is_empty());
+}
+
+#[test]
+fn auto_names_every_port_it_tried() {
+    let candidates = [
+        Endpoint {
+            transport: Transport::Ldaps,
+            port: closed_port(),
+        },
+        Endpoint {
+            transport: Transport::Ldaps,
+            port: closed_port(),
+        },
+        Endpoint {
+            transport: Transport::StartTls,
+            port: closed_port(),
+        },
+        Endpoint {
+            transport: Transport::Plain,
+            port: closed_port(),
+        },
+    ];
+    let (result, trace) = connect_auto(&auto_base(), "lab.corp", &credential(), None, &candidates);
+    let error = result.expect_err("nothing listens");
+    assert!(
+        matches!(error, LdapError::Tcp { attempts: 3, .. }),
+        "{error}"
+    );
+    assert_eq!(error.stage(), "tcp-connect");
+    let text = error.to_string();
+    assert!(text.contains(NO_SESSION), "{text}");
+    for label in ["LDAPS (", "LDAP with StartTLS (", "was not tried"] {
+        assert!(text.contains(label), "{label}: {text}");
+    }
+    assert_eq!(trace.reached, Some(candidates[0]));
+    assert!(error.hint().contains("inad doctor"), "{}", error.hint());
+}

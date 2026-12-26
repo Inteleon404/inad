@@ -1,17 +1,29 @@
 //! CLI argument definitions for inAD.
 //!
-//! This module defines the complete command-line surface described in the
-//! inAD specification: global target/auth/collection/performance/output/safety
-//! arguments, plus the `profile`, `session`, `doctor`, `analyze`, `export`, and
-//! `report` subcommands.
+//! The command line is organised like the framework: every flag sits in one
+//! of eight sections, so `--help` reads as a whole and nothing is loose.
+//!
+//! | Section | Holds |
+//! |---|---|
+//! | Target | The domain, the controller, the name server, the profile |
+//! | Authentication | Who binds, and how the password is given |
+//! | Transport | Forcing LDAPS, plaintext or a port; certificate verification |
+//! | Collection | The modules |
+//! | BloodHound | The BloodHound output |
+//! | Output | What is written where, and how much is printed |
+//! | Performance | Timeouts, retries, paging |
+//! | Safety | Scope and the dry run |
 //!
 //! Design notes:
-//! - Read-only mode is the default; `--read-only` is accepted for explicitness
-//!   but the engine starts in read-only unless a future write-capable flag is set.
+//! - Fewer flags, more intelligence: a plain collection writes the
+//!   BloodHound CE ingest ZIP; the transport is detected unless it is forced;
+//!   the full session archive is opt-in with `--full-session`.
+//! - Read-only mode is the only mode.
 //! - Password sources are mutually advisory: the credential manager picks the
 //!   most secure available source (prompt > env > file > inline).
-//! - Only collection flags present on the command line enable modules; `--all`
-//!   expands to every supported collector.
+//! - Flags that are accepted only for compatibility, and options of features
+//!   this version does not have, are hidden: the command line keeps working,
+//!   the help never promises what does not exist.
 
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
@@ -27,13 +39,15 @@ use std::path::PathBuf;
     about = "inAD - Active Directory Intelligence Framework",
     long_about = "inAD - Active Directory Intelligence Framework\n\n\
                   Beyond the Directory. Into the Infrastructure.\n\n\
-                  One CLI. One target configuration. Every supported AD assessment module."
+                  One CLI. One target configuration.\n\
+                  A plain collection writes a ZIP that BloodHound CE ingests as it is;\n\
+                  --full-session writes the complete session archive instead."
 )]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<SubCommand>,
 
-    // ===== Target Arguments =====
+    // ===== Target =====
     /// Target AD domain (e.g. MILLENNIUM.CORP)
     #[arg(long, global = true, help_heading = "Target")]
     pub domain: Option<String>,
@@ -50,81 +64,91 @@ pub struct Cli {
     #[arg(long, global = true, help_heading = "Target")]
     pub forest: Option<String>,
 
-    /// Authentication username (e.g. operator@MILLENNIUM.CORP)
-    #[arg(long, global = true, help_heading = "Target")]
-    pub username: Option<String>,
-
-    /// Authentication password (use sparingly; prefer --password-prompt)
-    #[arg(long, global = true, help_heading = "Target")]
-    pub password: Option<String>,
-
-    /// Prompt for password interactively (recommended)
-    #[arg(long, global = true, help_heading = "Target")]
-    pub password_prompt: bool,
-
-    /// Read password from the named environment variable
-    #[arg(long, global = true, help_heading = "Target", value_name = "VAR")]
-    pub password_env: Option<String>,
-
-    /// Path to a protected credential file
-    #[arg(long, global = true, help_heading = "Target")]
-    pub credential_file: Option<PathBuf>,
-
     /// DNS server address (overrides system resolver)
     #[arg(long, global = true, help_heading = "Target")]
     pub nameserver: Option<String>,
 
-    /// Override service port where supported
+    /// Use a saved target profile
     #[arg(long, global = true, help_heading = "Target")]
-    pub port: Option<u16>,
+    pub profile: Option<String>,
 
-    // ===== Authentication Arguments =====
-    /// Authentication method
-    #[arg(long, global = true, help_heading = "Authentication")]
-    pub auth: Option<String>,
+    // ===== Authentication =====
+    /// Authentication username (e.g. operator@MILLENNIUM.CORP)
+    #[arg(long, short = 'u', global = true, help_heading = "Authentication")]
+    pub username: Option<String>,
 
-    /// Kerberos authentication (not implemented; rejected with an explanation)
+    /// Authentication password (use sparingly; prefer --password-prompt)
     #[arg(long, global = true, help_heading = "Authentication")]
-    pub use_kerberos: bool,
+    pub password: Option<String>,
 
-    /// Accept a plaintext LDAP connection (StartTLS is tried first; a password is never sent in plaintext unless this is set)
+    /// Prompt for password interactively (recommended)
     #[arg(long, global = true, help_heading = "Authentication")]
-    pub use_ldap: bool,
+    pub password_prompt: bool,
 
-    /// Use LDAPS on port 636
-    #[arg(long, global = true, help_heading = "Authentication")]
-    pub use_ldaps: bool,
+    /// Read password from the named environment variable
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Authentication",
+        value_name = "VAR"
+    )]
+    pub password_env: Option<String>,
 
-    /// NTLM authentication (not implemented; rejected with an explanation)
+    /// Path to a protected credential file
     #[arg(long, global = true, help_heading = "Authentication")]
-    pub use_ntlm: bool,
-
-    /// Kerberos credential cache path
-    #[arg(long, global = true, help_heading = "Authentication")]
-    pub ccache: Option<PathBuf>,
-
-    /// Kerberos keytab path
-    #[arg(long, global = true, help_heading = "Authentication")]
-    pub keytab: Option<PathBuf>,
+    pub credential_file: Option<PathBuf>,
 
     /// Bind anonymously instead of using credentials
     #[arg(long, global = true, help_heading = "Authentication")]
     pub no_pass: bool,
 
-    /// Verify the TLS certificate (the default; kept for compatibility)
+    /// Authentication method (the one implemented is a simple bind)
     #[arg(long, global = true, help_heading = "Authentication")]
-    pub tls_verify: bool,
+    pub auth: Option<String>,
 
-    /// Disable TLS certificate verification (insecure)
-    #[arg(long, global = true, help_heading = "Authentication")]
-    pub tls_no_verify: bool,
+    /// Kerberos authentication (not implemented; rejected with an explanation)
+    #[arg(long, global = true, hide = true)]
+    pub use_kerberos: bool,
+
+    /// NTLM authentication (not implemented; rejected with an explanation)
+    #[arg(long, global = true, hide = true)]
+    pub use_ntlm: bool,
+
+    /// Kerberos credential cache path (not implemented; rejected with an explanation)
+    #[arg(long, global = true, hide = true)]
+    pub ccache: Option<PathBuf>,
+
+    /// Kerberos keytab path (not implemented; rejected with an explanation)
+    #[arg(long, global = true, hide = true)]
+    pub keytab: Option<PathBuf>,
+
+    // ===== Transport =====
+    /// Use LDAPS on port 636
+    #[arg(long, global = true, help_heading = "Transport")]
+    pub use_ldaps: bool,
+
+    /// Accept a plaintext LDAP connection (a password is never sent in plaintext unless this is set)
+    #[arg(long, global = true, help_heading = "Transport")]
+    pub use_ldap: bool,
+
+    /// Use this port; without it the transport is detected: LDAPS 636, global catalog over TLS 3269, StartTLS 389, global catalog 3268
+    #[arg(long, global = true, help_heading = "Transport")]
+    pub port: Option<u16>,
 
     /// Custom CA certificate path
-    #[arg(long, global = true, help_heading = "Authentication")]
+    #[arg(long, global = true, help_heading = "Transport")]
     pub tls_ca: Option<PathBuf>,
 
-    // ===== Collection Arguments =====
-    /// Run every implemented assessment module (never rpc or shares)
+    /// Disable TLS certificate verification (insecure)
+    #[arg(long, global = true, help_heading = "Transport")]
+    pub tls_no_verify: bool,
+
+    /// Verify the TLS certificate (the default; kept for compatibility)
+    #[arg(long, global = true, hide = true)]
+    pub tls_verify: bool,
+
+    // ===== Collection =====
+    /// Run every implemented assessment module (never rpc or shares); implies --full-session
     #[arg(long, global = true, help_heading = "Collection")]
     pub all: bool,
 
@@ -151,10 +175,6 @@ pub struct Cli {
     /// SMB/RPC port reachability on in-scope hosts (TCP connect only)
     #[arg(long, global = true, help_heading = "Collection")]
     pub smb: bool,
-
-    /// RPC enumeration (not implemented; reported as such)
-    #[arg(long, global = true, help_heading = "Collection")]
-    pub rpc: bool,
 
     /// Trust analysis
     #[arg(long, global = true, help_heading = "Collection")]
@@ -184,10 +204,6 @@ pub struct Cli {
     #[arg(long, global = true, help_heading = "Collection")]
     pub spns: bool,
 
-    /// Share inventory (not implemented; reported as such)
-    #[arg(long, global = true, help_heading = "Collection")]
-    pub shares: bool,
-
     /// Organizational Unit inventory
     #[arg(long, global = true, help_heading = "Collection")]
     pub ous: bool,
@@ -204,11 +220,78 @@ pub struct Cli {
     #[arg(long, global = true, help_heading = "Collection")]
     pub attack_paths: bool,
 
-    // ===== Performance Arguments =====
-    /// Accepted for compatibility; collection uses a single LDAP session
-    #[arg(long, global = true, help_heading = "Performance", default_value = "8")]
-    pub threads: usize,
+    /// RPC enumeration (not implemented; reported as such)
+    #[arg(long, global = true, hide = true)]
+    pub rpc: bool,
 
+    /// Share inventory (not implemented; reported as such)
+    #[arg(long, global = true, hide = true)]
+    pub shares: bool,
+
+    // ===== BloodHound =====
+    /// BloodHound CE output (the default): collect what its files need and write a ZIP that CE ingests as it is
+    #[arg(long, global = true, help_heading = "BloodHound")]
+    pub bloodhound: bool,
+
+    // ===== Output =====
+    /// Directory the ZIP is written to (default: current directory)
+    #[arg(long, global = true, help_heading = "Output")]
+    pub output: Option<PathBuf>,
+
+    /// Write the full session ZIP (collected data, reports, logs, manifest) instead of the ingest-ready BloodHound ZIP. Implied by --all, --export, --format csv|txt, --kerberos, --adcs, --acl, --spns, --analyze, --attack-paths, --discovery, --dns and --smb
+    #[arg(long, global = true, help_heading = "Output")]
+    pub full_session: bool,
+
+    /// Extra report inside the session ZIP (--full-session): txt or csv; report.json/.md/.html are always written.
+    /// `json` adds nothing to the ZIP but makes session, doctor and --dry-run print JSON instead of text
+    #[arg(long, global = true, help_heading = "Output")]
+    pub format: Option<OutputFormat>,
+
+    /// Also write the collected data as CSV files (implies --full-session)
+    #[arg(long, global = true, help_heading = "Output")]
+    pub export: bool,
+
+    /// Name of the ZIP (default inAD-BloodHound-DOMAIN-id.zip, or INAD-Session-DOMAIN-id.zip with --full-session)
+    #[arg(long, global = true, help_heading = "Output")]
+    pub zip_name: Option<String>,
+
+    /// Disable terminal colors
+    #[arg(long, global = true, help_heading = "Output")]
+    pub no_color: bool,
+
+    /// Re-open an existing session (session id or ZIP path) instead of collecting
+    #[arg(long, global = true, help_heading = "Output")]
+    pub session: Option<String>,
+
+    /// Verbose output
+    #[arg(long, short = 'v', global = true, help_heading = "Output")]
+    pub verbose: bool,
+
+    /// Debug logging
+    #[arg(long, global = true, help_heading = "Output")]
+    pub debug: bool,
+
+    /// Minimal terminal output
+    #[arg(long, short = 'q', global = true, help_heading = "Output")]
+    pub quiet: bool,
+
+    /// Accepted for compatibility; reports are always generated
+    #[arg(long, global = true, hide = true)]
+    pub report: bool,
+
+    /// Accepted for compatibility; a full session is always saved as a ZIP
+    #[arg(long, global = true, hide = true)]
+    pub save_session: bool,
+
+    /// Accepted for compatibility; output is always one ZIP archive
+    #[arg(long, global = true, hide = true)]
+    pub zip: bool,
+
+    /// Accepted for compatibility; the collected data is always included
+    #[arg(long, global = true, hide = true)]
+    pub zip_include_raw: bool,
+
+    // ===== Performance =====
     /// Connect and query timeout in seconds
     #[arg(
         long,
@@ -235,69 +318,15 @@ pub struct Cli {
     #[arg(long, global = true, help_heading = "Performance")]
     pub delay: Option<u64>,
 
+    /// Accepted for compatibility; collection uses a single LDAP session
+    #[arg(long, global = true, hide = true, default_value = "8")]
+    pub threads: usize,
+
     /// Accepted for compatibility; collection is sequential
-    #[arg(long, global = true, help_heading = "Performance")]
+    #[arg(long, global = true, hide = true)]
     pub no_parallel: bool,
 
-    /// Verbose output
-    #[arg(long, short = 'v', global = true, help_heading = "Performance")]
-    pub verbose: bool,
-
-    /// Debug logging
-    #[arg(long, global = true, help_heading = "Performance")]
-    pub debug: bool,
-
-    /// Minimal terminal output
-    #[arg(long, short = 'q', global = true, help_heading = "Performance")]
-    pub quiet: bool,
-
-    // ===== Output Arguments =====
-    /// Directory the session ZIP is written to (default: current directory)
-    #[arg(long, global = true, help_heading = "Output")]
-    pub output: Option<PathBuf>,
-
-    /// Extra report format inside the ZIP: txt, csv or zip (report.json/.md/.html are always written).
-    /// `json` adds nothing to the ZIP but makes session, doctor and --dry-run print JSON instead of text
-    #[arg(long, global = true, help_heading = "Output")]
-    pub format: Option<OutputFormat>,
-
-    /// Also export the collected data as CSV files
-    #[arg(long, global = true, help_heading = "Output")]
-    pub export: bool,
-
-    /// Accepted for compatibility; reports are always generated
-    #[arg(long, global = true, help_heading = "Output")]
-    pub report: bool,
-
-    /// Disable terminal colors
-    #[arg(long, global = true, help_heading = "Output")]
-    pub no_color: bool,
-
-    /// Accepted for compatibility; the session is always saved as a ZIP
-    #[arg(long, global = true, help_heading = "Output")]
-    pub save_session: bool,
-
-    /// Re-open an existing session (session id or ZIP path) instead of collecting
-    #[arg(long, global = true, help_heading = "Output")]
-    pub session: Option<String>,
-
-    /// Export BloodHound CE compatible data into the archive
-    #[arg(long, global = true, help_heading = "Output")]
-    pub bloodhound: bool,
-
-    /// Accepted for compatibility: output is always one ZIP archive
-    #[arg(long, global = true, help_heading = "Output")]
-    pub zip: bool,
-
-    /// Archive file name (default INAD-Session-DOMAIN-id.zip)
-    #[arg(long, global = true, help_heading = "Output")]
-    pub zip_name: Option<String>,
-
-    /// Accepted for compatibility: the collected data is always included
-    #[arg(long, global = true, help_heading = "Output")]
-    pub zip_include_raw: bool,
-
-    // ===== Safety Arguments =====
+    // ===== Safety =====
     /// Scope configuration file
     #[arg(long, global = true, help_heading = "Safety")]
     pub scope: Option<PathBuf>,
@@ -310,22 +339,17 @@ pub struct Cli {
     #[arg(long, global = true, help_heading = "Safety", num_args = 1..)]
     pub exclude: Option<Vec<String>>,
 
-    /// Preview planned operations without executing them
-    #[arg(long, global = true, help_heading = "Safety")]
-    pub dry_run: bool,
-
-    /// Read-only assessment mode (default)
-    #[arg(long, global = true, help_heading = "Safety")]
-    pub read_only: bool,
-
     /// Never use discovered hosts: only --dc / --dc-ip are contacted
     #[arg(long, global = true, help_heading = "Safety")]
     pub no_auto_scope: bool,
 
-    // ===== Profile selection =====
-    /// Use a saved target profile
-    #[arg(long, global = true, help_heading = "Profiles")]
-    pub profile: Option<String>,
+    /// Preview planned operations without executing them
+    #[arg(long, global = true, help_heading = "Safety")]
+    pub dry_run: bool,
+
+    /// Read-only assessment mode (the only mode)
+    #[arg(long, global = true, hide = true)]
+    pub read_only: bool,
 }
 
 /// Output formats supported by the export and report engines.
@@ -364,6 +388,9 @@ pub enum SubCommand {
     /// Manage saved assessment sessions (ZIP archives)
     #[command(subcommand)]
     Session(SessionAction),
+
+    /// Collect for BloodHound CE, or rebuild its ingest ZIP from a saved session
+    Bloodhound(BloodhoundArgs),
 
     /// Run environment and connectivity diagnostics
     Doctor(DoctorArgs),
@@ -418,6 +445,14 @@ pub enum SessionAction {
         #[arg(long)]
         to: Option<PathBuf>,
     },
+}
+
+/// `inad bloodhound` arguments.
+#[derive(Debug, Clone, Args)]
+pub struct BloodhoundArgs {
+    /// Build the ingest ZIP from an existing session (a ZIP path or a session id) instead of collecting; no domain controller is contacted
+    #[arg(long, value_name = "ZIP|ID")]
+    pub from_session: Option<String>,
 }
 
 /// `inad doctor` arguments.
@@ -521,6 +556,10 @@ pub struct CollectionPlan {
     pub containers: bool,
     pub analyze: bool,
     pub attack_paths: bool,
+    /// The AD CS assessment, as asked for with `--adcs`. The authorities and
+    /// templates are collected whenever `adcs` is set; the assessment only
+    /// when this is.
+    pub assess_adcs: bool,
 }
 
 impl CollectionPlan {
@@ -558,6 +597,7 @@ impl CollectionPlan {
                 containers: true,
                 analyze: true,
                 attack_paths: true,
+                assess_adcs: true,
             };
         }
         Self {
@@ -582,7 +622,49 @@ impl CollectionPlan {
             containers: cli.containers,
             analyze: cli.analyze,
             attack_paths: cli.attack_paths,
+            assess_adcs: cli.adcs,
         }
+    }
+
+    /// What a plain collection gathers: everything the nine BloodHound CE
+    /// files need, and nothing that only the session archive holds.
+    pub fn bloodhound() -> Self {
+        Self {
+            not_implemented: Vec::new(),
+            discovery: false,
+            dns: false,
+            ldap: true,
+            kerberos: false,
+            // The authorities and templates, for the two certificate files.
+            adcs: true,
+            smb: false,
+            rpc: false,
+            trusts: true,
+            acl: false,
+            gpo: true,
+            users: true,
+            groups: true,
+            computers: true,
+            spns: false,
+            shares: false,
+            ous: true,
+            containers: true,
+            analyze: false,
+            attack_paths: false,
+            assess_adcs: false,
+        }
+    }
+
+    /// The plan of a run: what the flags ask for, or the BloodHound
+    /// collection when no module was requested.
+    pub fn for_run(cli: &Cli) -> Self {
+        let plan = Self::from_cli(cli);
+        if !plan.is_empty() {
+            return plan;
+        }
+        let mut default = Self::bloodhound();
+        default.not_implemented = plan.not_implemented;
+        default
     }
 
     /// Returns true if at least one module is enabled.
@@ -661,6 +743,68 @@ impl CollectionPlan {
             || self.acl
             || self.analyze
             || self.attack_paths
+    }
+}
+
+impl Cli {
+    /// The flags that ask for something only the session archive holds - an
+    /// analysis, the DNS, discovery or SMB assessment, the AD CS assessment,
+    /// CSV or text reports - in the order the help lists them.
+    pub fn session_only_requests(&self, plan: &CollectionPlan) -> Vec<&'static str> {
+        let mut flags = Vec::new();
+        if self.all {
+            flags.push("--all");
+        }
+        if self.export {
+            flags.push("--export");
+        }
+        match self.format {
+            Some(OutputFormat::Csv) => flags.push("--format csv"),
+            Some(OutputFormat::Txt) => flags.push("--format txt"),
+            _ => {}
+        }
+        if self.full_session {
+            flags.push("--full-session");
+        }
+        for (asked, flag) in [
+            (plan.kerberos, "--kerberos"),
+            (plan.assess_adcs, "--adcs"),
+            // Their results (`acl_summary.json`, `spn_index.json`) exist
+            // only in the session archive.
+            (plan.acl, "--acl"),
+            (plan.spns, "--spns"),
+            (plan.analyze, "--analyze"),
+            (plan.attack_paths, "--attack-paths"),
+            (plan.discovery, "--discovery"),
+            (plan.dns, "--dns"),
+            (plan.smb, "--smb"),
+        ] {
+            if asked {
+                flags.push(flag);
+            }
+        }
+        flags
+    }
+
+    /// Whether the run asks for something only the full session archive
+    /// holds ([`Cli::session_only_requests`]).
+    pub fn asks_for_full_session(&self, plan: &CollectionPlan) -> bool {
+        !self.session_only_requests(plan).is_empty()
+    }
+
+    /// Whether the command line names a target or credentials, so that
+    /// `inad` without anything prints the help instead of collecting.
+    pub fn names_a_target(&self) -> bool {
+        self.domain.is_some()
+            || self.dc.is_some()
+            || self.dc_ip.is_some()
+            || self.profile.is_some()
+            || self.username.is_some()
+            || !self.no_pass
+                && (self.password.is_some()
+                    || self.password_prompt
+                    || self.password_env.is_some()
+                    || self.credential_file.is_some())
     }
 }
 
@@ -831,5 +975,258 @@ mod tests {
             }
             _ => panic!("expected doctor"),
         }
+    }
+
+    #[test]
+    fn bloodhound_is_the_plan_of_a_plain_collection() {
+        // No module flag: what the nine BloodHound files need, nothing else.
+        let cli = Cli::try_parse_from(["inad", "--domain", "X.CORP"]).unwrap();
+        let plan = CollectionPlan::for_run(&cli);
+        assert_eq!(
+            plan.enabled_modules(),
+            [
+                "ldap",
+                "adcs",
+                "trusts",
+                "gpo",
+                "users",
+                "groups",
+                "computers",
+                "ous",
+                "containers"
+            ]
+        );
+        assert!(
+            !plan.assess_adcs,
+            "the AD CS assessment belongs to the session"
+        );
+        assert!(!plan.analyze && !plan.attack_paths && !plan.dns && !plan.smb);
+
+        // A module flag keeps its meaning.
+        let cli = Cli::try_parse_from(["inad", "--domain", "X.CORP", "--users"]).unwrap();
+        assert_eq!(CollectionPlan::for_run(&cli).enabled_modules(), ["users"]);
+
+        // What does not exist is still reported.
+        let cli = Cli::try_parse_from(["inad", "--domain", "X.CORP", "--rpc"]).unwrap();
+        let plan = CollectionPlan::for_run(&cli);
+        assert_eq!(plan.not_implemented, ["rpc"]);
+        assert!(plan.users);
+    }
+
+    #[test]
+    fn full_session_is_implied_by_what_only_the_archive_holds() {
+        let full = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            cli.asks_for_full_session(&CollectionPlan::for_run(&cli))
+        };
+        // A plain collection, and inventories only: the ingest ZIP.
+        assert!(!full(&["inad", "--domain", "X"]));
+        assert!(!full(&[
+            "inad",
+            "--domain",
+            "X",
+            "--users",
+            "--gpo",
+            "--ous",
+            "--containers"
+        ]));
+        assert!(!full(&["inad", "--domain", "X", "--format", "json"]));
+        // Said outright, or implied by what lives only in the session archive.
+        // `--adcs` asks for the AD CS assessment; the authorities and
+        // templates alone come with the plain collection.
+        for args in [
+            vec!["inad", "--full-session"],
+            vec!["inad", "--domain", "X", "--adcs"],
+            vec!["inad", "--export"],
+            vec!["inad", "--format", "csv"],
+            vec!["inad", "--format", "txt"],
+            vec!["inad", "--all"],
+            vec!["inad", "--analyze"],
+            vec!["inad", "--attack-paths"],
+            vec!["inad", "--kerberos"],
+            vec!["inad", "--domain", "X", "--acl"],
+            vec!["inad", "--domain", "X", "--spns"],
+            vec!["inad", "--dns"],
+            vec!["inad", "--discovery"],
+            vec!["inad", "--smb"],
+        ] {
+            assert!(full(&args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_inad_prints_the_help_instead_of_collecting() {
+        let named = |args: &[&str]| Cli::try_parse_from(args).unwrap().names_a_target();
+        assert!(!named(&["inad"]));
+        assert!(!named(&["inad", "--quiet"]));
+        assert!(!named(&["inad", "--output", "/tmp"]));
+        assert!(named(&["inad", "--domain", "X"]));
+        assert!(named(&["inad", "--dc-ip", "10.0.0.1"]));
+        assert!(named(&["inad", "--profile", "lab"]));
+        assert!(named(&["inad", "-u", "u@X", "--password-prompt"]));
+        // A bind method alone names no target.
+        assert!(!named(&["inad", "--no-pass"]));
+    }
+
+    #[test]
+    fn bloodhound_subcommand_parses() {
+        let cli = Cli::try_parse_from([
+            "inad",
+            "bloodhound",
+            "--domain",
+            "X.CORP",
+            "--dc-ip",
+            "10.0.0.1",
+            "-u",
+            "tester@X.CORP",
+            "--password-prompt",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(SubCommand::Bloodhound(args)) => assert!(args.from_session.is_none()),
+            _ => panic!("expected bloodhound"),
+        }
+        assert_eq!(cli.domain.as_deref(), Some("X.CORP"));
+        assert_eq!(cli.username.as_deref(), Some("tester@X.CORP"));
+        assert!(cli.password_prompt);
+
+        let cli = Cli::try_parse_from(["inad", "bloodhound", "--from-session", "abc.zip"]).unwrap();
+        match cli.command {
+            Some(SubCommand::Bloodhound(args)) => {
+                assert_eq!(args.from_session.as_deref(), Some("abc.zip"))
+            }
+            _ => panic!("expected bloodhound"),
+        }
+        // The other flags of the run are global: they parse, and the command
+        // decides what to do with them.
+        let cli =
+            Cli::try_parse_from(["inad", "bloodhound", "--domain", "X", "--full-session"]).unwrap();
+        assert!(cli.full_session);
+        assert_eq!(
+            cli.session_only_requests(&CollectionPlan::for_run(&cli)),
+            ["--full-session"],
+            "the command refuses them with their names"
+        );
+    }
+
+    #[test]
+    fn full_session_flag_parses() {
+        let cli = Cli::try_parse_from(["inad", "--domain", "X", "--full-session"]).unwrap();
+        assert!(cli.full_session);
+    }
+
+    #[test]
+    fn help_has_eight_sections_and_nothing_loose() {
+        use clap::CommandFactory;
+        let sections = [
+            "Target",
+            "Authentication",
+            "Transport",
+            "Collection",
+            "BloodHound",
+            "Output",
+            "Performance",
+            "Safety",
+        ];
+        let mut seen = Vec::new();
+        for arg in Cli::command().get_arguments() {
+            // clap's own flags carry no section.
+            if matches!(arg.get_id().as_str(), "help" | "version") {
+                continue;
+            }
+            let heading = arg.get_help_heading().map(str::to_string);
+            if arg.is_hide_set() {
+                assert!(
+                    heading.is_none(),
+                    "{} is hidden and sectioned",
+                    arg.get_id()
+                );
+                continue;
+            }
+            let heading = heading.unwrap_or_else(|| {
+                panic!(
+                    "--{} sits loose: no help heading",
+                    arg.get_long().unwrap_or("")
+                )
+            });
+            assert!(sections.contains(&heading.as_str()), "{heading}");
+            if seen.last().is_none_or(|last| last != &heading) {
+                seen.push(heading);
+            }
+        }
+        // Every section, in the order the help prints them.
+        let mut sorted = sections;
+        sorted.sort_unstable();
+        let mut seen_sorted = seen.clone();
+        seen_sorted.sort_unstable();
+        assert_eq!(seen_sorted, sorted);
+        // ... and that order is the one the struct declares.
+        let help = Cli::command().render_long_help().to_string();
+        let positions: Vec<usize> = sections
+            .iter()
+            .map(|section| {
+                help.find(&format!("{section}:"))
+                    .unwrap_or_else(|| panic!("{section} is not a heading of the help"))
+            })
+            .collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "{positions:?}"
+        );
+    }
+
+    #[test]
+    fn compatibility_and_unimplemented_flags_are_hidden_but_still_parse() {
+        use clap::CommandFactory;
+        // Still accepted, so nothing that used them breaks.
+        let cli = Cli::try_parse_from([
+            "inad",
+            "--threads",
+            "4",
+            "--no-parallel",
+            "--report",
+            "--save-session",
+            "--zip",
+            "--zip-include-raw",
+            "--read-only",
+            "--tls-verify",
+            "--rpc",
+            "--shares",
+        ])
+        .unwrap();
+        assert_eq!(cli.threads, 4);
+        assert!(cli.read_only && cli.tls_verify && cli.rpc);
+
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("BloodHound:"), "{help}");
+        for hidden in [
+            "--threads",
+            "--no-parallel",
+            "--report",
+            "--save-session",
+            "--zip",
+            "--zip-include-raw",
+            "--read-only",
+            "--use-kerberos",
+            "--use-ntlm",
+            "--ccache",
+            "--keytab",
+            "--rpc",
+            "--shares",
+            "--tls-verify",
+        ] {
+            assert!(
+                !help.contains(&format!("{hidden}\n")),
+                "{hidden} is advertised"
+            );
+            assert!(
+                !help.contains(&format!("{hidden} ")),
+                "{hidden} is advertised"
+            );
+        }
+        // What exists is advertised, under its own heading.
+        assert!(help.contains("--full-session"));
+        assert!(help.contains("--use-ldaps"));
+        assert!(help.contains("--bloodhound"));
     }
 }

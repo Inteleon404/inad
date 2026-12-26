@@ -6,7 +6,7 @@
 //! applies) and classified as open, closed (connection refused) or filtered
 //! (no answer).
 //!
-//! NOT implemented in 0.1.0 (declared, not simulated): SMB2/3 session
+//! NOT implemented in this version (declared, not simulated): SMB2/3 session
 //! establishment, share enumeration, share permission analysis, logged-on
 //! session enumeration and SMB signing assessment. No placeholder data is
 //! emitted for them.
