@@ -286,7 +286,7 @@ Manifest
 - AD CS patterns that need CA registry, KDC or HTTP data
   (`docs/known-limitations.md`).
 
-## [0.1.0] — 2026-12-17 — earlier state of the cycle
+## [0.1.0-dev] — 2026-12-17 — initial implementation
 
 The first implementation of the LDAP engine, the object collectors, the
 access-control, Kerberos and AD CS assessments, the rule and graph engines,
