@@ -1,21 +1,28 @@
 <p align="center">
   <a href="https://inad.redrecon.cfd/">
-    <img src="docs/brand/inad-logo.svg" alt="inAD" width="190">
+    <img src="https://raw.githubusercontent.com/Inteleon404/inad/main/docs/brand/inad-logo.svg" alt="inAD logo" width="190">
   </a>
 </p>
+
 <h3 align="center">Active Directory Intelligence Framework</h3>
+
 <p align="center">A read-only Active Directory security assessment tool, in a single Rust binary.</p>
 
 <p align="center">
-  <a href="https://github.com/inteleon404/inad/releases"><img src="https://img.shields.io/github/v/release/inteleon404/inad?style=flat-square&color=4c8cff&label=release" alt="Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/inteleon404/inad?style=flat-square&color=17b9b0&label=license" alt="License"></a>
-  <img src="https://img.shields.io/badge/rust-1.89%2B-orange?style=flat-square&logo=rust" alt="Rust">
-  <img src="https://img.shields.io/badge/mode-read--only-2f9e44?style=flat-square" alt="Read-only">
-  <a href="https://inad.redrecon.cfd/"><img src="https://img.shields.io/badge/docs-online-4c8cff?style=flat-square" alt="Docs"></a>
+  <a href="https://github.com/Inteleon404/inad/releases"><img src="https://img.shields.io/github/v/release/Inteleon404/inad?style=flat-square&color=4c8cff&label=release" alt="Latest release"></a>
+  <a href="https://github.com/Inteleon404/inad/blob/main/LICENSE"><img src="https://img.shields.io/github/license/Inteleon404/inad?style=flat-square&color=17b9b0&label=license" alt="License"></a>
+  <img src="https://img.shields.io/badge/rust-1.89%2B-orange?style=flat-square&logo=rust" alt="Rust 1.89 or newer">
+  <img src="https://img.shields.io/badge/mode-read--only-2f9e44?style=flat-square" alt="Read-only mode">
+  <a href="https://inad.redrecon.cfd/"><img src="https://img.shields.io/badge/docs-online-4c8cff?style=flat-square" alt="Online documentation"></a>
 </p>
 
 <p align="center">
-  <a href="#overview">Overview</a> · <a href="#features">Features</a> · <a href="#installation">Installation</a> · <a href="#usage">Usage</a> · <a href="#the-archive">Archive</a> · <a href="https://inad.redrecon.cfd/">Docs</a>
+  <a href="#overview">Overview</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#the-archive">Archive</a> ·
+  <a href="https://inad.redrecon.cfd/">Docs</a>
 </p>
 
 ---
