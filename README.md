@@ -9,8 +9,8 @@
 <p align="center">A read-only Active Directory security assessment tool, in a single Rust binary.</p>
 
 <p align="center">
-  <a href="https://github.com/Inteleon404/inad/releases"><img src="https://img.shields.io/github/v/release/Inteleon404/inad?style=flat-square&color=4c8cff&label=release" alt="Latest release"></a>
-  <a href="https://github.com/Inteleon404/inad/blob/main/LICENSE"><img src="https://img.shields.io/github/license/Inteleon404/inad?style=flat-square&color=17b9b0&label=license" alt="License"></a>
+  <a href="https://github.com/Inteleon404/inad/releases"><img src="https://img.shields.io/badge/release-v0.1.1-4c8cff?style=flat-square" alt="Latest release: v0.1.1"></a>
+  <a href="https://github.com/Inteleon404/inad/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-17b9b0?style=flat-square" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/rust-1.89%2B-orange?style=flat-square&logo=rust" alt="Rust 1.89 or newer">
   <img src="https://img.shields.io/badge/mode-read--only-2f9e44?style=flat-square" alt="Read-only mode">
   <a href="https://inad.redrecon.cfd/"><img src="https://img.shields.io/badge/docs-online-4c8cff?style=flat-square" alt="Online documentation"></a>
@@ -24,7 +24,6 @@
   <a href="#the-archive">Archive</a> ·
   <a href="https://inad.redrecon.cfd/">Docs</a>
 </p>
-
 ---
 
 ## Overview
